@@ -4,6 +4,159 @@ import XCTest
 @testable import ChromecastRemoteBridge
 
 final class WebEditorTests: XCTestCase {
+    @MainActor func testGeneratedPlaceholderAndRealDraftInABackgroundBrowser() async throws {
+        let chrome = URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        try XCTSkipUnless(Bundle(url: chrome)?.executableURL != nil && AXIsProcessTrusted(), "需要 Chrome 和本机辅助功能权限")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let page = root.appendingPathComponent("editor.html")
+        try """
+        <!doctype html><meta charset="utf-8">
+        <style>.hint::before { content: attr(data-hint); float: left; height: 0; pointer-events: none }</style>
+        <div id="bridge-editor" contenteditable="true" role="textbox"><p class="hint" data-hint="这是测试提示"><br></p></div>
+        <script>
+        const field = document.getElementById("bridge-editor");
+        function caret() {
+            field.focus();
+            getSelection().collapse(field.firstElementChild, 0);
+        }
+        function draft() {
+            field.innerHTML = "<p>这是测试提示<br></p>";
+            caret();
+        }
+        field.addEventListener("input", () => field.firstElementChild.classList.remove("hint"));
+        caret();
+        </script>
+        """.write(to: page, atomically: true, encoding: .utf8)
+
+        let child = Process()
+        child.executableURL = try XCTUnwrap(Bundle(url: chrome)?.executableURL)
+        child.arguments = ["--user-data-dir=" + root.path, "--no-startup-window", "--remote-debugging-port=0",
+                           "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
+                           "--disable-sync", "--disable-extensions", "--disable-background-networking", "--disable-component-update",
+                           "--use-mock-keychain", "--password-store=basic", "--force-renderer-accessibility=complete"]
+        child.standardError = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        func checkBackground() throws {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != child.processIdentifier else {
+                throw CocoaError(.userCancelled)
+            }
+        }
+        let portFile = root.appendingPathComponent("DevToolsActivePort")
+        let deadline = ContinuousClock.now + .seconds(10)
+        var endpoint: [Substring] = []
+        while child.isRunning, endpoint.count != 2, .now < deadline {
+            endpoint = (try? String(contentsOf: portFile, encoding: .utf8))?.split(separator: "\n") ?? []
+            if endpoint.count != 2 { try await Task.sleep(for: .milliseconds(30)) }
+        }
+        guard endpoint.count == 2, let port = UInt16(endpoint[0]), endpoint[1].hasPrefix("/devtools/browser/") else {
+            return XCTFail("独立浏览器未就绪")
+        }
+        let session = URLSession(configuration: .ephemeral)
+        let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)\(endpoint[1])"))
+        let socket = session.webSocketTask(with: URLRequest(url: url, timeoutInterval: 5))
+        socket.resume()
+        defer { socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel() }
+        var sequence = 0, tabSession: String?
+        @discardableResult func command(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
+            try checkBackground()
+            sequence += 1
+            var message: [String: Any] = ["id": sequence, "method": method, "params": params]
+            message["sessionId"] = tabSession
+            let bytes = try JSONSerialization.data(withJSONObject: message)
+            try await socket.send(.string(String(decoding: bytes, as: UTF8.self)))
+            while case .string(let reply) = try await socket.receive() {
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any])
+                if object["id"] as? Int == sequence { return try XCTUnwrap(object["result"] as? [String: Any], method) }
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
+        let created = try await command("Target.createTarget", ["url": page.absoluteString, "newWindow": true, "background": true,
+                                                                  "focus": false, "left": -10_000, "top": -10_000, "width": 500, "height": 260])
+        let id = try XCTUnwrap(created["targetId"] as? String)
+        let attached = try await command("Target.attachToTarget", ["targetId": id, "flatten": true])
+        tabSession = try XCTUnwrap(attached["sessionId"] as? String)
+
+        let app = AXUIElementCreateApplication(child.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        func attr(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(node, name as CFString, &value) == .success ? value : nil
+        }
+        func editor() -> AXUIElement? {
+            var queue = [app], seen = Set<AXUIElement>()
+            while let node = queue.popLast(), seen.count < 600 {
+                guard seen.insert(node).inserted else { continue }
+                if attr(node, "AXDOMIdentifier") as? String == "bridge-editor" { return node }
+                queue += attr(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            }
+            return nil
+        }
+        var found: AXUIElement?
+        while found == nil, child.isRunning, .now < deadline {
+            try checkBackground()
+            found = editor()
+            if found == nil { try await Task.sleep(for: .milliseconds(40)) }
+        }
+        let field = try XCTUnwrap(found)
+        func waitForValue(_ text: String) async throws {
+            let limit = ContinuousClock.now + .seconds(3)
+            repeat {
+                try checkBackground()
+                if attr(field, kAXValueAttribute) as? String == text { return }
+                try await Task.sleep(for: .milliseconds(20))
+            } while .now < limit
+            XCTFail("独立输入框未显示完整预期文字")
+        }
+        let phrase = "测试一下语音输入"
+        try await waitForValue("这是测试提示\n")
+        XCTAssertNil(attr(field, kAXPlaceholderValueAttribute))
+        let before = try XCTUnwrap(DictationTarget.position(in: field, checkPlaceholder: true))
+        XCTAssertTrue(before.emptyParagraph)
+        let readback = DictationTarget.valueReadback(for: phrase, in: field, from: before)
+        XCTAssertEqual(readback?(), false)
+        XCTAssertFalse(DictationTarget.containsInsertedText("这是测试提示", in: field, from: before, changedDuringInput: false))
+        try await command("Input.insertText", ["text": phrase])
+        try await waitForValue(phrase)
+        XCTAssertTrue(DictationTarget.containsInsertedText(phrase, in: field, from: before, changedDuringInput: false))
+        XCTAssertEqual(readback?(), true)
+        let next = try XCTUnwrap(DictationTarget.position(in: field))
+        XCTAssertEqual(next.location, phrase.utf16.count)
+        let continuation = "，继续听写"
+        try await command("Input.insertText", ["text": continuation])
+        try await waitForValue(phrase + continuation)
+        XCTAssertTrue(DictationTarget.containsInsertedText(continuation, in: field, from: next, changedDuringInput: false))
+        XCTAssertTrue(DictationTarget.containsInsertedText(phrase + continuation, in: field, from: before, changedDuringInput: false))
+
+        try await command("Runtime.evaluate", ["expression": "draft()"])
+        try await waitForValue("这是测试提示\n")
+        XCTAssertFalse(DictationTarget.containsInsertedText(phrase, in: field, from: before, changedDuringInput: false))
+        XCTAssertEqual(readback?(), false)
+        let existing = try XCTUnwrap(DictationTarget.position(in: field, checkPlaceholder: true))
+        XCTAssertFalse(existing.emptyParagraph)
+        let draftReadback = DictationTarget.valueReadback(for: phrase, in: field, from: existing)
+        try await command("Input.insertText", ["text": phrase])
+        try await waitForValue(phrase + "这是测试提示\n")
+        XCTAssertTrue(DictationTarget.containsInsertedText(phrase, in: field, from: existing, changedDuringInput: false))
+        try await command("Runtime.evaluate", ["expression": "field.firstElementChild.textContent = '测试一下语音输入'"])
+        try await waitForValue(phrase)
+        XCTAssertFalse(DictationTarget.containsInsertedText(phrase, in: field, from: existing, changedDuringInput: false))
+        XCTAssertEqual(draftReadback?(), false)
+
+        try await command("Runtime.evaluate", ["expression": "field.innerHTML = '<p><br></p>'; caret()"])
+        try await waitForValue("\n")
+        let emptyLine = try XCTUnwrap(DictationTarget.position(in: field, checkPlaceholder: true))
+        XCTAssertTrue(emptyLine.emptyParagraph)
+        try await command("Input.insertText", ["text": phrase])
+        try await waitForValue(phrase)
+        XCTAssertTrue(DictationTarget.containsInsertedText(phrase, in: field, from: emptyLine, changedDuringInput: false))
+        XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, child.processIdentifier)
+    }
+
     @MainActor func testMultilineCorrectionContinuationAndCaretChangeInAnIsolatedWebEditor() async throws {
         // --app 会自行激活窗口，即使 Launch Services 要求后台启动，实体键盘仍可能写入测试页。
         try XCTSkipUnless(getenv("CI").map { String(cString: $0) } == "true" || getenv("BRIDGE_CHROME_UI_TEST").map { String(cString: $0) } == "1",

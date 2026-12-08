@@ -26,6 +26,12 @@ private extension AXUIElement {
         var value: CFTypeRef?
         return AXUIElementCopyParameterizedAttributeValue(self, name as CFString, parameter, &value) == .success ? value : nil
     }
+
+    var advertisesEditableAncestor: Bool? {
+        var names: CFArray?
+        guard AXUIElementCopyAttributeNames(self, &names) == .success else { return nil }
+        return (names as? [String])?.contains(kAXEditableAncestorAttribute)
+    }
 }
 
 struct DictationRecovery {
@@ -312,9 +318,33 @@ struct DictationTarget {
 
     private static func showsPlaceholder(_ field: AXUIElement, at position: Position) -> Bool {
         // 网页占位提示也会被计入字符数。只有编辑器明确标记为空时才能整段写入。
-        guard position.length == 0, let placeholder = field.string(kAXPlaceholderValueAttribute),
-              !placeholder.isEmpty, position.count == placeholder.utf16.count else { return false }
-        return field.string(kAXValueAttribute) == placeholder
+        guard position.length == 0, let count = position.count, count > 0 else { return false }
+        func fillsField(_ hint: String) -> Bool {
+            let units = hint.utf16.count
+            guard units > 0, units == count || units == count - 1,
+                  let value = field.string(kAXValueAttribute) else { return false }
+            return units == count ? value == hint : value == hint + "\n"
+        }
+        if let hint = field.string(kAXPlaceholderValueAttribute), fillsField(hint) { return true }
+        guard count <= valueReadLimit, position.location == 0 || position.location >= count - 1,
+              field.advertisesEditableAncestor == true else { return false }
+
+        // CSS 提示语在 macOS 上是静态装饰文字，普通草稿的文本节点则声明自己属于可编辑区域。
+        var node = field
+        for _ in 0..<6 {
+            var values: CFArray?
+            guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, 2, &values) == .success,
+                  let children = values as? [AXUIElement], children.count == 1 else { return false }
+            node = children[0]
+            switch node.string(kAXRoleAttribute) {
+            case kAXGroupRole: continue
+            case kAXStaticTextRole:
+                guard node.advertisesEditableAncestor == false, let hint = node.string(kAXValueAttribute) else { return false }
+                return fillsField(hint) && isWebEditor(field)
+            default: return false
+            }
+        }
+        return false
     }
 
     static func position(in field: AXUIElement, checkPlaceholder: Bool = false) -> Position? {
@@ -328,7 +358,8 @@ struct DictationTarget {
         var position = Position(location: range.location, length: range.length, count: count)
         if checkPlaceholder {
             // Chromium 的范围有时忽略占位符，此时字段中最多只有这一个字符。
-            position.emptyParagraph = (position.count == 1 && range.length == 0 && range.location == 1 && field.string(kAXValueAttribute) == "\n")
+            position.emptyParagraph = (position.count == 1 && range.length == 0 && field.string(kAXValueAttribute) == "\n"
+                                        && (range.location == 1 || isWebEditor(field)))
                 || showsPlaceholder(field, at: position)
         }
         return position
@@ -357,7 +388,12 @@ struct DictationTarget {
         guard !value.isEqual(to: expected) else { return nil }
         let count = expected.utf16.count
         // 光标可能滞后；只有原稿在原选区发生了预期的完整替换，整段读回才能作证。
-        return { boundedValue(in: field, count: count)?.isEqual(to: expected) == true }
+        return {
+            guard boundedValue(in: field, count: count)?.isEqual(to: expected) == true else { return false }
+            guard before.emptyParagraph else { return true }
+            guard let current = position(in: field) else { return false }
+            return !showsPlaceholder(field, at: current)
+        }
     }
 
     static func text(in field: AXUIElement, range: CFRange, count: Int? = nil) -> String? {
