@@ -31,7 +31,7 @@ private extension AXUIElement {
 struct DictationRecovery {
     static let lifetime: Duration = .seconds(600)
     enum Reason: String {
-        case unconfirmed = "未确认写入", dispatched = "已发送，待核对", chooseCaret = "请确认光标", incomplete = "听写中断", preview = "含未定稿预览"
+        case unconfirmed = "未确认写入", dispatched = "请核对输入框", chooseCaret = "请确认光标", incomplete = "听写中断", preview = "含未定稿预览"
     }
     struct Entry {
         let turn: Int, text: String, incomplete: Bool, expires: ContinuousClock.Instant
@@ -338,6 +338,13 @@ struct DictationTarget {
         guard let count, (0...valueReadLimit).contains(count), let value = field.attr(kAXValueAttribute) as? NSString,
               value.length == count else { return nil }
         return value
+    }
+
+    static func canReadContent(in field: AXUIElement) -> Bool {
+        guard let caret = position(in: field) else { return false }
+        if boundedValue(in: field, count: caret.count) != nil { return true }
+        guard caret.count != 0 else { return false }
+        return text(in: field, range: CFRange(location: max(0, caret.location - 1), length: 1))?.isEmpty == false
     }
 
     static func valueReadback(for text: String, in field: AXUIElement, from before: Position) -> (() -> Bool)? {

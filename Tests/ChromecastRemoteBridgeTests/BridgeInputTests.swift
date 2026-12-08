@@ -348,6 +348,22 @@ final class BridgeInputTests: XCTestCase {
         }
     }
 
+    @MainActor func testAnEditorThatHidesItsTextKeepsRecoveryAfterDispatch() async throws {
+        try await withEditor { child, directory, _ in
+            try await setEditor("unreadable", in: directory)
+            let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(destination.target.focusedField())
+            let phrase = "测试一下语音效果"
+            let delivery = await SystemEventPoster.pasteText(phrase, to: destination) { true }
+            var value: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value)
+            XCTAssertNil(value)
+            XCTAssertEqual(delivery, .dispatched)
+            try await setEditor("field", in: directory)
+            try await waitForValue(phrase, in: field)
+        }
+    }
+
     func testRecoveredDraftsFollowRecordingOrderWhenDeliveriesFinishOutOfOrder() {
         var recovery = DictationRecovery()
         recovery.save("后一句的已识别部分", turn: 3)

@@ -565,7 +565,8 @@ enum SystemEventPoster {
             }
             try? await Task.sleep(for: .milliseconds(35))
         } while ContinuousClock.now < deadline
-        return .unconfirmed
+        guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
+        return target.hasFocus(field) && DictationTarget.canReadContent(in: field) ? .unconfirmed : .dispatched
     }
 
     @MainActor static func typeAtChosenCaret(_ text: String, to destination: DictationTarget.Destination?,

@@ -2,7 +2,12 @@ import AppKit
 
 final class FixtureTextView: NSTextView {
     var rangeReadable = true
+    var valueReadable = true
     var staleCaret = false
+
+    override func accessibilityValue() -> String? {
+        valueReadable ? super.accessibilityValue() : nil
+    }
 
     override func accessibilityNumberOfCharacters() -> Int {
         staleCaret ? 0 : super.accessibilityNumberOfCharacters()
@@ -59,7 +64,8 @@ _ = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
     try? FileManager.default.removeItem(at: command)
     editor.focusMode = mode
     editor.field.staleCaret = mode == "staleCaret"
-    editor.field.rangeReadable = !["valueOnly", "valueOnlySelection", "staleCaret"].contains(mode)
+    editor.field.valueReadable = mode != "unreadable"
+    editor.field.rangeReadable = !["valueOnly", "valueOnlySelection", "staleCaret", "unreadable"].contains(mode)
     if mode == "valueOnlySelection" {
         editor.field.string = "同句🎙️旧稿同句"
         editor.field.setSelectedRange((editor.field.string as NSString).range(of: "旧稿"))
