@@ -258,6 +258,12 @@ final class BridgeInputTests: XCTestCase {
             let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
             let field = try XCTUnwrap(destination.target.focusedField())
             let phrase = "测试一下语音效果"
+            let existing = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
+            let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -90_000, y: 0, width: 800, height: 600) })
+            defer { overlay.hideImmediately() }
+            overlay.showWriting(phrase)
+            let panel = try XCTUnwrap(NSApplication.shared.windows.compactMap { $0 as? NSPanel }.first { !existing.contains(ObjectIdentifier($0)) })
+            XCTAssertTrue(panel.isVisible)
             var receipt: DictationTarget.Insertion?
             let result = await SystemEventPoster.pasteText(phrase, to: destination, onConfirmed: { receipt = $0 }) { true }
             var actual: CFTypeRef?
@@ -272,10 +278,9 @@ final class BridgeInputTests: XCTestCase {
             }
             XCTAssertEqual(result, .confirmed)
             XCTAssertTrue(receipt?.canReplace == true)
-            let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -90_000, y: 0, width: 800, height: 600) })
-            defer { overlay.hideImmediately() }
-            overlay.showDelivery(result, text: phrase, turn: 1, canRetry: true)
-            XCTAssertEqual(overlay.model.state, .completed(phrase))
+            overlay.showDelivery(result, turn: 1, canRetry: true)
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertEqual(overlay.model.state, .hidden)
 
             try await setEditor("valueOnlySelection", in: directory)
             let selection = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
@@ -328,7 +333,7 @@ final class BridgeInputTests: XCTestCase {
         }
     }
 
-    @MainActor func testRevertedWriteOrLostFocusCannotShowCompleted() async throws {
+    @MainActor func testRevertedWriteOrLostFocusShowsRecovery() async throws {
         try await withEditor { child, directory, _ in
             let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -90_000, y: 0, width: 800, height: 600) })
             defer { overlay.hideImmediately() }
@@ -341,7 +346,7 @@ final class BridgeInputTests: XCTestCase {
                 try await setEditor(mode, in: directory)
                 let delivery = await result.value
                 XCTAssertEqual(delivery, mode == "table" ? .dispatched : .unconfirmed)
-                overlay.showDelivery(delivery, text: "测试", turn: 1)
+                overlay.showDelivery(delivery, turn: 1)
                 XCTAssertEqual(overlay.model.state, .recoverable(turn: 1, reason: mode == "table" ? .dispatched : .unconfirmed))
                 try await waitForValue(mode == "table" ? "前测试后" : "前乙稿后", in: field)
             }

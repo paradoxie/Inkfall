@@ -752,7 +752,7 @@ final class MouseModeController {
 
 enum RemoteVoiceOverlayState: Equatable {
     case hidden, preparing, recording, finalizing, writing, retrying
-    case completed(String), failed(String), notice(String)
+    case failed(String), notice(String)
     case modelOffer(message: String, model: QwenModel, recoveredTurn: Int?, containsPreview: Bool)
     case recoverable(turn: Int, reason: DictationRecovery.Reason)
     case review(original: String, candidate: String, canReplace: Bool, note: String?)
@@ -828,7 +828,6 @@ final class RemoteVoiceOverlayController {
         presentPanel()
         let duration: TimeInterval? = overrideDuration ?? {
             switch state {
-            case .completed: return model.canRetry ? 4.5 : 1.35
             case .failed: return 5
             case .recoverable: return 7
             case .notice: return 3
@@ -873,10 +872,9 @@ final class RemoteVoiceOverlayController {
         present(.writing)
     }
 
-    func showDelivery(_ delivery: DictationDelivery, text: String, turn: Int, canRetry: Bool = false) {
+    func showDelivery(_ delivery: DictationDelivery, turn: Int, canRetry: Bool = false) {
         if let reason = delivery.recoveryReason { return showRecovery(turn: turn, reason: reason, canRetry: canRetry) }
-        model.transcript = text; model.canRetry = canRetry
-        present(.completed(text))
+        hideImmediately()
     }
 
     func showRecovery(turn: Int, reason: DictationRecovery.Reason, canRetry: Bool = false) {
@@ -915,7 +913,6 @@ final class RemoteVoiceOverlayController {
             switch model.state {
             case .preparing, .recording, .finalizing, .writing: return model.showsPreview ? (328, 132) : (152, 52)
             case .recoverable: return (model.canRetry ? 290 : 232, 50)
-            case .completed: return (model.canRetry ? 228 : 186, 50)
             case .retrying: return (252, 50)
             case .notice(let text): return (min(520, max(250, CGFloat(text.count) * 14 + 52)), 50)
             case .failed: return (252, 68)
@@ -927,7 +924,6 @@ final class RemoteVoiceOverlayController {
         let size = NSSize(width: width + inset * 2, height: height + inset * 2)
         switch model.state {
         case .recording, .recoverable, .modelOffer, .review, .retrying: panel.ignoresMouseEvents = false
-        case .completed: panel.ignoresMouseEvents = !model.canRetry
         default: panel.ignoresMouseEvents = true
         }
         if let visible = visibleFrame() {
@@ -990,13 +986,6 @@ private struct RemoteVoiceOverlayView: View {
             switch model.state {
             case .hidden:
                 EmptyView()
-            case .completed:
-                RemoteVoiceSurface(tone: .accent, glassStyle: .regular) {
-                    HStack(spacing: 9) {
-                        Label(model.canRetry ? "已输入" : "已输入 · 遥控器语音", systemImage: "checkmark")
-                        if model.canRetry { retryButton }
-                    }.font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
-                }
             case .modelOffer(let message, let choice, let turn, let containsPreview):
                 RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
                     DictationModelOfferView(message: message, model: choice, store: modelStore(choice),
@@ -1155,11 +1144,9 @@ private struct RemoteVoiceOverlayView: View {
 }
 
 private struct RemoteVoiceSurface<Content: View>: View {
-    enum Tone { case standard, accent }
     enum Form { case capsule, preview }
     enum GlassStyle { case clear, regular }
 
-    var tone: Tone = .standard
     var form: Form = .capsule
     var glassStyle: GlassStyle = .clear
     var shimmerActive: Bool = false
@@ -1198,17 +1185,11 @@ private struct RemoteVoiceSurface<Content: View>: View {
                 }
                 .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
         } else {
-            let glass: Glass = {
-                if tone == .accent {
-                    return .regular.tint(Color.accentColor.opacity(0.65))
-                }
-                return glassStyle == .clear ? .clear.interactive() : .regular
-            }()
             inner
-                .glassEffect(glass, in: Capsule())
+                .glassEffect(glassStyle == .clear ? .clear.interactive() : .regular, in: Capsule())
                 .overlay {
                     RemoteVoiceLiquidRim(
-                        isClearStyle: glassStyle == .clear && tone == .standard,
+                        isClearStyle: glassStyle == .clear,
                         shimmerActive: shimmerActive,
                         energy: energy
                     )
@@ -1221,16 +1202,10 @@ private struct RemoteVoiceSurface<Content: View>: View {
     private func legacyGlassBody<V: View>(_ inner: V) -> some View {
         let shape = RemoteVoiceSurfaceShape(isPreview: form == .preview)
         inner
-            .background {
-                if tone == .accent {
-                    shape.fill(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                } else {
-                    shape.fill(.ultraThinMaterial)
-                }
-            }
+            .background { shape.fill(.ultraThinMaterial) }
             .overlay {
                 RemoteVoiceLiquidRim(
-                    isClearStyle: glassStyle == .clear && tone == .standard,
+                    isClearStyle: glassStyle == .clear,
                     shimmerActive: shimmerActive,
                     energy: energy,
                     isPreview: form == .preview
@@ -2775,9 +2750,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { self.showCandidate(note: "复制失败，请重试") }
         }
         ov.onChooseCaret = { [weak self] turn in
-            guard let self else { return }
+            guard let self, self.dictationPhase == .idle else { return }
             self.expireDictation()
             guard let entry = self.recovery.entries.first(where: { $0.turn == turn }) else { return }
+            let generation = self.dictationGeneration
             let destination = DictationTarget.Destination.capture()
             self.voiceOverlay.showWriting(entry.text)
             self.queueDictationResult(turn) { bridge, epoch in
@@ -2785,7 +2761,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard bridge.inputGeneration == epoch else { return }
                 if delivery == .confirmed { bridge.recovery.remove(turn: turn) }
                 if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
-                bridge.voiceOverlay.showDelivery(delivery, text: entry.text, turn: turn)
+                if bridge.dictationPhase == .idle, bridge.dictationGeneration == generation {
+                    bridge.voiceOverlay.showDelivery(delivery, turn: turn)
+                }
             }
         }
         ov.onCopy = { [weak self] turn in
@@ -3074,7 +3052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     bridge.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
                 }
                 if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
-                    bridge.voiceOverlay.showDelivery(delivery, text: text, turn: turn, canRetry: canRetry)
+                    bridge.voiceOverlay.showDelivery(delivery, turn: turn, canRetry: canRetry)
                 }
             }
         }
@@ -3122,7 +3100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cancelRetry()
             recent = nil
             switch voiceOverlay.model.state {
-            case .review, .retrying, .completed: voiceOverlay.hideImmediately()
+            case .review, .retrying: voiceOverlay.hideImmediately()
             default: break
             }
         }
