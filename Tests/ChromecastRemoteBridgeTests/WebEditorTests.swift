@@ -88,10 +88,15 @@ final class WebEditorTests: XCTestCase {
         let continuation = await SystemEventPoster.pasteText("我马上到", to: capture(), after: corrected, joinClauses: true) { true }
         XCTAssertEqual(continuation, .confirmed)
         XCTAssertEqual(try documentText(), "前你先走，我马上到后")
+        let phrase = "测试一下语音效果"
+        let destination = DictationTarget.Destination.capture(frontmostPID: { app.processIdentifier })
+        let dictated = await SystemEventPoster.pasteText(phrase, to: destination) { true }
+        XCTAssertEqual(try documentText(), "前你先走，我马上到" + phrase + "后")
+        XCTAssertEqual(dictated, .confirmed)
         let long = String(repeating: "边", count: 72)
         let stopped = await SystemEventPoster.pasteText(long, to: capture()) { true }
         guard case .interrupted(let remaining) = stopped else { return XCTFail("选区改变后应停止输入") }
         XCTAssertTrue((1..<long.count).contains(remaining.count))
-        XCTAssertEqual(try documentText(), "前你先走，我马上到" + long.dropLast(remaining.count) + "后")
+        XCTAssertEqual(try documentText(), "前你先走，我马上到" + phrase + long.dropLast(remaining.count) + "后")
     }
 }

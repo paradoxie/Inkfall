@@ -31,7 +31,7 @@ private extension AXUIElement {
 struct DictationRecovery {
     static let lifetime: Duration = .seconds(600)
     enum Reason: String {
-        case unconfirmed = "未确认写入", dispatched = "写入待核对", chooseCaret = "请确认光标", incomplete = "听写中断", preview = "含未定稿预览"
+        case unconfirmed = "未确认写入", dispatched = "已发送，待核对", chooseCaret = "请确认光标", incomplete = "听写中断", preview = "含未定稿预览"
     }
     struct Entry {
         let turn: Int, text: String, incomplete: Bool, expires: ContinuousClock.Instant
@@ -54,6 +54,7 @@ struct DictationRecovery {
 }
 
 struct DictationTarget {
+    private static let valueReadLimit = 16_384
     let pid: pid_t
     private let window: AXUIElement?
     private let responder: AXUIElement?
@@ -127,7 +128,7 @@ struct DictationTarget {
         var canTypeWithoutReadback: Bool {
             guard interaction == target.activity(), target.currentTitle == target.title, target.allowsExplicitTyping else { return false }
             guard let selection, let field, let context else { return true }
-            return (!context.isReadable(at: selection) || !DictationTarget.supportsRangeReadback(field)) && target.hasFocus(field)
+            return (!context.isReadable(at: selection) || !DictationTarget.supportsRangeReadback(field, count: selection.count)) && target.hasFocus(field)
                 && DictationTarget.position(in: field, checkPlaceholder: selection.emptyParagraph) == selection && Context(field, selection) == context
         }
 
@@ -157,13 +158,13 @@ struct DictationTarget {
             let start = position.location, end = start + position.length
             let leftSize = min(24, start), rightSize = min(24, position.count.map { max(0, $0 - end) } ?? 24)
             func sample(_ location: Int, _ length: Int) -> String? {
-                length > 0 ? DictationTarget.text(in: field, range: CFRange(location: location, length: length)) : ""
+                length > 0 ? DictationTarget.text(in: field, range: CFRange(location: location, length: length), count: position.count) : ""
             }
             left = sample(start - leftSize, leftSize)
             var length = rightSize, next = sample(end, length)
-            if next == nil, DictationTarget.supportsRangeReadback(field) {
+            if next == nil, DictationTarget.supportsRangeReadback(field, count: position.count) {
                 while next == nil && length > 1 { length /= 2; next = sample(end, length) }
-                if next == nil, let count = position.count, count <= 16_384,
+                if next == nil, let count = position.count, count <= DictationTarget.valueReadLimit,
                    let value = field.string(kAXValueAttribute), value.utf16.count == count,
                    let prefix = sample(0, end), prefix == value.replacingOccurrences(of: "\n", with: "") { next = "" }
             }
@@ -183,10 +184,11 @@ struct DictationTarget {
         }
     }
 
-    static func supportsRangeReadback(_ field: AXUIElement) -> Bool {
+    static func supportsRangeReadback(_ field: AXUIElement, count: Int?) -> Bool {
         var attributes: CFArray?
-        return AXUIElementCopyParameterizedAttributeNames(field, &attributes) == .success
-            && (attributes as? [String])?.contains(kAXStringForRangeParameterizedAttribute) == true
+        if AXUIElementCopyParameterizedAttributeNames(field, &attributes) == .success, let names = attributes as? [String],
+           names.contains(kAXStringForRangeParameterizedAttribute) || names.contains(kAXAttributedStringForRangeParameterizedAttribute) { return true }
+        return boundedValue(in: field, count: count) != nil
     }
 
     func focusedField() -> AXUIElement? {
@@ -240,7 +242,7 @@ struct DictationTarget {
     }
 
     struct Confirmation {
-        private var firstMatch: ContinuousClock.Instant?
+        private(set) var firstMatch: ContinuousClock.Instant?
 
         mutating func observe(_ matches: Bool, at now: ContinuousClock.Instant) -> Bool {
             guard matches else { firstMatch = nil; return false }
@@ -332,17 +334,41 @@ struct DictationTarget {
         return position
     }
 
-    static func text(in field: AXUIElement, range: CFRange) -> String? {
+    private static func boundedValue(in field: AXUIElement, count: Int?) -> NSString? {
+        guard let count, (0...valueReadLimit).contains(count), let value = field.attr(kAXValueAttribute) as? NSString,
+              value.length == count else { return nil }
+        return value
+    }
+
+    static func valueReadback(for text: String, in field: AXUIElement, from before: Position) -> (() -> Bool)? {
+        let units = text.utf16.count
+        guard units <= valueReadLimit, let value = boundedValue(in: field, count: before.count) else { return nil }
+        let range = before.emptyParagraph ? NSRange(location: 0, length: value.length) : NSRange(location: before.location, length: before.length)
+        guard range.location >= 0, range.location <= value.length, range.length >= 0, range.length <= value.length - range.location,
+              value.length - range.length <= valueReadLimit - units else { return nil }
+        let expected = value.replacingCharacters(in: range, with: text)
+        guard !value.isEqual(to: expected) else { return nil }
+        let count = expected.utf16.count
+        // 光标可能滞后；只有原稿在原选区发生了预期的完整替换，整段读回才能作证。
+        return { boundedValue(in: field, count: count)?.isEqual(to: expected) == true }
+    }
+
+    static func text(in field: AXUIElement, range: CFRange, count: Int? = nil) -> String? {
         var span = range
         guard let value = AXValueCreate(.cfRange, &span) else { return nil }
-        return field.param(kAXStringForRangeParameterizedAttribute, value) as? String
+        if let plain = field.param(kAXStringForRangeParameterizedAttribute, value) as? String { return plain }
+        if let rich = field.param(kAXAttributedStringForRangeParameterizedAttribute, value) as? NSAttributedString { return rich.string }
+        // 部分输入框只公开整段内容。仅从长度可核实的短文本中取原光标范围。
+        guard let count, range.location >= 0, range.location <= count, range.length >= 0, range.length <= count - range.location,
+              let contents = boundedValue(in: field, count: count) else { return nil }
+        return contents.substring(with: NSRange(location: range.location, length: range.length))
     }
 
     private static func matches(_ expected: String, in field: AXUIElement, range: CFRange, count: Int?) -> Bool {
-        guard let raw = text(in: field, range: range) else { return false }
+        guard let raw = text(in: field, range: range, count: count) else { return false }
         if raw == expected { return true }
         guard expected.contains("\n"), raw == expected.replacingOccurrences(of: "\n", with: ""),
-              let count, count <= 16_384, range.location <= count,
+              let count, count <= valueReadLimit, range.location <= count,
               let value = field.string(kAXValueAttribute), value.utf16.count == count,
               let prefix = range.location == 0 ? "" : text(in: field, range: CFRange(location: 0, length: range.location)) else { return false }
         // Chromium 的富文本范围忽略块间换行；同时核对原位置的前缀与含换行的实际值。
@@ -360,7 +386,7 @@ struct DictationTarget {
         guard let after = position(in: field) else { return false }
         if before.emptyParagraph, showsPlaceholder(field, at: after) { return false }
         let exact = confirms(text, before: before, after: after, changedDuringInput: changedDuringInput, replacedLength: replacedLength) { range in
-            let raw = Self.text(in: field, range: range)
+            let raw = Self.text(in: field, range: range, count: after.count)
             guard raw != text, text.contains("\n") else { return raw }
             let compactLength = text.utf16.count - text.utf16.filter { $0 == 10 }.count
             if matches(text, in: field, range: CFRange(location: range.location, length: compactLength), count: after.count) { return text }

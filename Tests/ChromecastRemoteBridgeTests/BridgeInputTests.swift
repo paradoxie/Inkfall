@@ -137,7 +137,7 @@ final class BridgeInputTests: XCTestCase {
         XCTAssertNil(SystemEventPoster.unicodeEvents(for: Character(character)))
     }
 
-    @MainActor func testCancelledCorrectionKeepsCaretAndComplexTextIsInsertedWithoutClipboard() async throws {
+    @MainActor private func withEditor(_ body: (Process, URL, NSPasteboard) async throws -> Void) async throws {
         try XCTSkipUnless(SystemEventPoster.isAccessibilityTrusted() && !IsSecureEventInputEnabled(), "需要本机辅助功能权限")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -163,10 +163,30 @@ final class BridgeInputTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(child.isRunning)
+        try await body(child, directory, board)
+    }
+
+    @MainActor private func setEditor(_ mode: String, in directory: URL) async throws {
+        let done = directory.appendingPathComponent("done")
+        try? FileManager.default.removeItem(at: done)
+        try mode.write(to: directory.appendingPathComponent("command"), atomically: true, encoding: .utf8)
+        let limit = ContinuousClock.now + .seconds(2)
+        while !FileManager.default.fileExists(atPath: done.path), ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: done.path))
+    }
+
+    @MainActor func testCancelledCorrectionKeepsCaretAndComplexTextIsInsertedWithoutClipboard() async throws {
+        try await withEditor(checkCorrection)
+    }
+
+    @MainActor private func checkCorrection(child: Process, directory: URL, board: NSPasteboard) async throws {
         var activity: UInt64 = 0
         func capture() -> DictationTarget.Destination? {
             DictationTarget.Destination.capture(activity: { activity }, frontmostPID: { child.processIdentifier })
         }
+        let deadline = ContinuousClock.now + .seconds(5)
         var captured = capture()
         while captured?.target.focusedField() == nil, child.isRunning, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(30))
@@ -204,14 +224,7 @@ final class BridgeInputTests: XCTestCase {
         XCTAssertEqual(board.string(forType: .string), "原剪贴板")
 
         func setEditor(_ mode: String) async throws {
-            let done = directory.appendingPathComponent("done")
-            try? FileManager.default.removeItem(at: done)
-            try mode.write(to: directory.appendingPathComponent("command"), atomically: true, encoding: .utf8)
-            let limit = ContinuousClock.now + .seconds(2)
-            while !FileManager.default.fileExists(atPath: done.path), ContinuousClock.now < limit {
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: done.path))
+            try await self.setEditor(mode, in: directory)
         }
         try await setEditor("甲")
         let old = capture()
@@ -237,6 +250,102 @@ final class BridgeInputTests: XCTestCase {
         try await setEditor("field")
         XCTAssertEqual(DictationTarget.text(in: field, range: CFRange(location: 0, length: 4)), "前口述后")
         XCTAssertEqual(board.string(forType: .string), "原剪贴板")
+    }
+
+    @MainActor func testWrittenTextIsConfirmedInAnEditorWithOnlyValueReadback() async throws {
+        try await withEditor { child, directory, _ in
+            try await setEditor("valueOnly", in: directory)
+            let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(destination.target.focusedField())
+            let phrase = "测试一下语音效果"
+            var receipt: DictationTarget.Insertion?
+            let result = await SystemEventPoster.pasteText(phrase, to: destination, onConfirmed: { receipt = $0 }) { true }
+            var actual: CFTypeRef?
+            XCTAssertEqual(AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &actual), .success)
+            XCTAssertEqual(actual as? String, phrase)
+            var range = CFRange(location: 0, length: phrase.utf16.count)
+            let span = try XCTUnwrap(AXValueCreate(.cfRange, &range))
+            for key in [kAXStringForRangeParameterizedAttribute, kAXAttributedStringForRangeParameterizedAttribute] {
+                var value: CFTypeRef?
+                _ = AXUIElementCopyParameterizedAttributeValue(field, key as CFString, span, &value)
+                XCTAssertNil(value, key)
+            }
+            XCTAssertEqual(result, .confirmed)
+            XCTAssertTrue(receipt?.canReplace == true)
+            let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -90_000, y: 0, width: 800, height: 600) })
+            defer { overlay.hideImmediately() }
+            overlay.showDelivery(result, text: phrase, turn: 1, canRetry: true)
+            XCTAssertEqual(overlay.model.state, .completed(phrase))
+
+            try await setEditor("valueOnlySelection", in: directory)
+            let selection = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            let before = try XCTUnwrap(DictationTarget.position(in: field))
+            let check = try XCTUnwrap(DictationTarget.valueReadback(for: "同句", in: field, from: before))
+            XCTAssertFalse(check())
+            let replacement = await SystemEventPoster.pasteText("同句", to: selection) { true }
+            XCTAssertEqual(replacement, .confirmed)
+            try await waitForValue("同句🎙️同句同句", in: field)
+        }
+    }
+
+    @MainActor func testActivityAfterInsertionDoesNotHideAConfirmedWrite() async throws {
+        try await withEditor { child, _, _ in
+            var activity: UInt64 = 0
+            let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { activity }, frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(destination.target.focusedField())
+            let phrase = "测试一下语音效果"
+            let result = Task { @MainActor in await SystemEventPoster.pasteText(phrase, to: destination) { true } }
+            try await waitForValue("前" + phrase + "后", in: field)
+            activity += 1
+            let delivery = await result.value
+            XCTAssertEqual(delivery, .confirmed)
+        }
+    }
+
+    @MainActor private func waitForValue(_ expected: String, in field: AXUIElement) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        var actual: CFTypeRef?
+        repeat {
+            try await Task.sleep(for: .milliseconds(10))
+            _ = AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &actual)
+        } while actual as? String != expected && .now < deadline
+        XCTAssertEqual(actual as? String, expected)
+    }
+
+    @MainActor func testExactFieldValueCanConfirmWithAStaleCaretButCannotAuthorizeCorrection() async throws {
+        try await withEditor { child, directory, _ in
+            try await setEditor("staleCaret", in: directory)
+            let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(destination.target.focusedField())
+            let before = DictationTarget.position(in: field)
+            let phrase = "测试一下语音效果"
+            var receipt: DictationTarget.Insertion?
+            let result = await SystemEventPoster.pasteText(phrase, to: destination, onConfirmed: { receipt = $0 }) { true }
+            try await waitForValue(phrase, in: field)
+            XCTAssertEqual(DictationTarget.position(in: field), before)
+            XCTAssertEqual(result, .confirmed)
+            XCTAssertNil(receipt)
+        }
+    }
+
+    @MainActor func testRevertedWriteOrLostFocusCannotShowCompleted() async throws {
+        try await withEditor { child, directory, _ in
+            let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -90_000, y: 0, width: 800, height: 600) })
+            defer { overlay.hideImmediately() }
+            for mode in ["乙", "table"] {
+                try await setEditor("乙", in: directory)
+                let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+                let field = try XCTUnwrap(destination.target.focusedField())
+                let result = Task { @MainActor in await SystemEventPoster.pasteText("测试", to: destination) { true } }
+                try await waitForValue("前测试后", in: field)
+                try await setEditor(mode, in: directory)
+                let delivery = await result.value
+                XCTAssertEqual(delivery, mode == "table" ? .dispatched : .unconfirmed)
+                overlay.showDelivery(delivery, text: "测试", turn: 1)
+                XCTAssertEqual(overlay.model.state, .recoverable(turn: 1, reason: mode == "table" ? .dispatched : .unconfirmed))
+                try await waitForValue(mode == "table" ? "前测试后" : "前乙稿后", in: field)
+            }
+        }
     }
 
     func testRecoveredDraftsFollowRecordingOrderWhenDeliveriesFinishOutOfOrder() {

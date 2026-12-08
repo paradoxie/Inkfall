@@ -123,7 +123,7 @@ final class VoiceOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.model.transcript, "今天下雨。")
         XCTAssertTrue(panel.isVisible)
         XCTAssertFalse(panel.isKeyWindow)
-        overlay.showCompleted("今天下雨。")
+        overlay.showDelivery(.confirmed, text: "今天下雨。", turn: 1)
         XCTAssertEqual(overlay.model.state, .completed("今天下雨。"))
     }
 
@@ -135,7 +135,7 @@ final class VoiceOverlayTests: XCTestCase {
         overlay.showFinalizing()
         overlay.showWriting("好")
         XCTAssertTrue(overlay.model.showsPreview)
-        overlay.showCompleted("好")
+        overlay.showDelivery(.confirmed, text: "好", turn: 1)
         overlay.showPreparing()
         overlay.showRecording()
         try await Task.sleep(for: .milliseconds(1500))
@@ -199,7 +199,7 @@ final class VoiceOverlayTests: XCTestCase {
         overlay.showNoticeIfIdle("已关联这只遥控器")
         XCTAssertEqual(overlay.model.state, .recording)
 
-        overlay.showCompleted("测试完成", canRetry: true)
+        overlay.showDelivery(.confirmed, text: "测试完成", turn: 2, canRetry: true)
         overlay.showNoticeIfIdle("🖱 鼠标模式已开启")
         XCTAssertEqual(overlay.model.state, .completed("测试完成"))
     }

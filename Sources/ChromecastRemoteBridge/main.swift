@@ -393,6 +393,15 @@ enum DictationDelivery: Equatable {
     case confirmed, dispatched, unconfirmed
     case interrupted(remaining: String)
     case needsCaret
+
+    var recoveryReason: DictationRecovery.Reason? {
+        switch self {
+        case .confirmed: return nil
+        case .dispatched: return .dispatched
+        case .needsCaret: return .chooseCaret
+        case .unconfirmed, .interrupted: return .unconfirmed
+        }
+    }
 }
 
 enum SystemEventPoster {
@@ -462,7 +471,7 @@ enum SystemEventPoster {
         let canType = input.allSatisfy { $0.utf16.count <= unicodeEventLimit } && input.unicodeScalars.allSatisfy {
             $0.properties.generalCategory != .control || ($0 == "\n" && DictationTarget.isMultiline(field))
         }
-        guard atomic || (canType && DictationTarget.supportsRangeReadback(field)) else {
+        guard atomic || (canType && DictationTarget.supportsRangeReadback(field, count: before.count)) else {
             return insertion == nil && canType && target.allowsExplicitTyping ? .needsCaret : .unconfirmed
         }
         var selectedOriginal = false, dispatched = false
@@ -485,6 +494,7 @@ enum SystemEventPoster {
               selection.location == before.location, selection.length == before.length, selection.count == before.count else { return .unconfirmed }
 
         let prior = DictationTarget.Context(field, before)
+        let valueReadback = DictationTarget.valueReadback(for: input, in: field, from: before)
         func contentChanged() -> Bool {
             guard before.count == nil else { return false }
             guard let now = DictationTarget.position(in: field) else { return false }
@@ -541,8 +551,14 @@ enum SystemEventPoster {
         let deadline = ContinuousClock.now + .seconds(2)
         var confirmation = DictationTarget.Confirmation()
         repeat {
-            guard stillFocused() else { return .unconfirmed }
-            let matches = DictationTarget.containsInsertedText(input, in: field, from: before, changedDuringInput: contentChanged(), replacedLength: insertion?.original.utf16.count)
+            guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
+            guard target.hasFocus(field) else { return .dispatched }
+            // 已读到原位置的文字后，其他按键不应打断只读复核。首次读回仍须能归因于本次写入。
+            let canUseRange = confirmation.firstMatch != nil || target.activity() == activity
+            guard canUseRange || valueReadback != nil else { return .dispatched }
+            let rangeMatches = canUseRange && DictationTarget.containsInsertedText(
+                input, in: field, from: before, changedDuringInput: contentChanged(), replacedLength: insertion?.original.utf16.count)
+            let matches = rangeMatches || valueReadback?() == true
             if confirmation.observe(matches, at: .now) {
                 if let receipt = target.insertion(of: text, afterPrefixOfLength: separator.utf16.count, from: before, in: field) { onConfirmed?(receipt) }
                 return .confirmed
@@ -856,7 +872,8 @@ final class RemoteVoiceOverlayController {
         present(.writing)
     }
 
-    func showCompleted(_ text: String, canRetry: Bool = false) {
+    func showDelivery(_ delivery: DictationDelivery, text: String, turn: Int, canRetry: Bool = false) {
+        if let reason = delivery.recoveryReason { return showRecovery(turn: turn, reason: reason, canRetry: canRetry) }
         model.transcript = text; model.canRetry = canRetry
         present(.completed(text))
     }
@@ -2765,13 +2782,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.queueDictationResult(turn) { bridge, epoch in
                 let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination) { bridge.inputGeneration == epoch }
                 guard bridge.inputGeneration == epoch else { return }
-                if delivery == .confirmed {
-                    bridge.recovery.remove(turn: turn)
-                    bridge.voiceOverlay.showCompleted(entry.text, canRetry: false)
-                } else {
-                    if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
-                    bridge.voiceOverlay.showRecovery(turn: turn, reason: delivery == .dispatched ? .dispatched : .unconfirmed)
-                }
+                if delivery == .confirmed { bridge.recovery.remove(turn: turn) }
+                if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
+                bridge.voiceOverlay.showDelivery(delivery, text: entry.text, turn: turn)
             }
         }
         ov.onCopy = { [weak self] turn in
@@ -3051,18 +3064,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard bridge.inputGeneration == epoch else { return }
                 bridge.recent = RecentDictation(turn: turn, segments: expansion == nil ? segments : [], style: expansion == nil ? style : .original, original: text, insertion: receipt)
                 let canRetry = bridge.canRetryLastDictation
-                if delivery == .confirmed {
-                    if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn { bridge.voiceOverlay.showCompleted(text, canRetry: canRetry) }
-                    bridge.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
-                } else {
+                if let reason = delivery.recoveryReason {
                     let remaining: String
                     if case .interrupted(let suffix) = delivery { remaining = suffix } else { remaining = text }
                     bridge.recovery.save(remaining, turn: turn)
-                    if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
-                        let reason: DictationRecovery.Reason = delivery == .needsCaret ? .chooseCaret : .unconfirmed
-                        bridge.voiceOverlay.showRecovery(turn: turn, reason: reason, canRetry: canRetry)
-                    }
-                    bridge.viewModel.lastSignalSummary = "写入未确认，可从菜单取回听写"
+                    bridge.viewModel.lastSignalSummary = "\(reason.rawValue)，可从菜单取回听写"
+                } else {
+                    bridge.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
+                }
+                if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
+                    bridge.voiceOverlay.showDelivery(delivery, text: text, turn: turn, canRetry: canRetry)
                 }
             }
         }
@@ -3212,21 +3223,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.expireDictation()
             guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
             self.retryTask = nil
-            if replaced == .confirmed {
+            if let reason = replaced.recoveryReason {
+                self.keepCorrection(text, turn: turn, reason: reason)
+            } else {
                 self.updateRecent(text: text, insertion: receipt)
                 self.recovery.remove(turn: turn)
                 self.voiceOverlay.present(.notice("已替换原句"))
-            } else {
-                self.keepCorrection(text, turn: turn)
             }
             self.refreshStatusUI()
         }
     }
 
-    private func keepCorrection(_ text: String, turn: Int) {
+    private func keepCorrection(_ text: String, turn: Int, reason: DictationRecovery.Reason = .unconfirmed) {
         updateRecent(text: text, insertion: nil)
         recovery.save(text, turn: turn)
-        voiceOverlay.showRecovery(turn: turn, reason: .unconfirmed, canRetry: canRetryLastDictation)
+        voiceOverlay.showRecovery(turn: turn, reason: reason, canRetry: canRetryLastDictation)
         refreshStatusUI()
     }
 
