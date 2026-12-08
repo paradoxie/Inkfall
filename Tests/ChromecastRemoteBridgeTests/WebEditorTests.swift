@@ -5,6 +5,9 @@ import XCTest
 
 final class WebEditorTests: XCTestCase {
     @MainActor func testMultilineCorrectionContinuationAndCaretChangeInAnIsolatedWebEditor() async throws {
+        // --app 会自行激活窗口，即使 Launch Services 要求后台启动，实体键盘仍可能写入测试页。
+        try XCTSkipUnless(getenv("CI").map { String(cString: $0) } == "true" || getenv("BRIDGE_CHROME_UI_TEST").map { String(cString: $0) } == "1",
+                          "Chrome 需要专用图形会话；可在该会话用 BRIDGE_CHROME_UI_TEST=1 运行")
         let chrome = URL(fileURLWithPath: "/Applications/Google Chrome.app")
         let fm = FileManager.default
         try XCTSkipUnless(fm.fileExists(atPath: chrome.path) && SystemEventPoster.isAccessibilityTrusted() && !IsSecureEventInputEnabled(),
@@ -18,6 +21,7 @@ final class WebEditorTests: XCTestCase {
         <div id="editor" role="textbox" contenteditable="true">前旧稿后</div>
         <script>
         const field = document.getElementById("editor");
+        let ready = false;
         function selectRange(start, end) {
             const range = document.createRange();
             range.setStart(field.firstChild, start);
@@ -30,6 +34,8 @@ final class WebEditorTests: XCTestCase {
         field.addEventListener("beforeinput", event => {
             if (event.data === "验") {
                 event.preventDefault();
+                if (ready) return;
+                ready = true;
                 selectRange(1, 3);
                 document.title = "试输就绪";
             }

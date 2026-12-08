@@ -4,6 +4,13 @@ final class FixtureTextView: NSTextView {
     var rangeReadable = true
     var valueReadable = true
     var staleCaret = false
+    var writableSelection = true
+
+    @available(macOS, deprecated: 10.10)
+    override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+        if !writableSelection, attribute == .selectedText { return false }
+        return super.accessibilityIsAttributeSettable(attribute)
+    }
 
     override func accessibilityValue() -> String? {
         valueReadable ? super.accessibilityValue() : nil
@@ -63,6 +70,7 @@ _ = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
     guard let mode = try? String(contentsOf: command, encoding: .utf8) else { return }
     try? FileManager.default.removeItem(at: command)
     editor.focusMode = mode
+    editor.field.writableSelection = mode != "typed"
     editor.field.staleCaret = mode == "staleCaret"
     editor.field.valueReadable = mode != "unreadable"
     editor.field.rangeReadable = !["valueOnly", "valueOnlySelection", "staleCaret", "unreadable"].contains(mode)

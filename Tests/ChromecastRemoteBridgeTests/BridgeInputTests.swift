@@ -364,6 +364,21 @@ final class BridgeInputTests: XCTestCase {
         }
     }
 
+    @MainActor func testKeyboardDeliveryConfirmsEveryChunkInABackgroundEditor() async throws {
+        try await withEditor { child, directory, _ in
+            try await setEditor("typed", in: directory)
+            XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, child.processIdentifier)
+            let destination = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(destination.target.focusedField())
+            XCTAssertFalse(DictationTarget.canReplaceSelection(in: field))
+            let phrase = "测试一下语音效果" + String(repeating: "连续听写", count: 6)
+            let result = await SystemEventPoster.pasteText(phrase, to: destination) { true }
+            try await waitForValue("前" + phrase + "后", in: field)
+            XCTAssertEqual(result, .confirmed)
+            XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, child.processIdentifier)
+        }
+    }
+
     func testRecoveredDraftsFollowRecordingOrderWhenDeliveriesFinishOutOfOrder() {
         var recovery = DictationRecovery()
         recovery.save("后一句的已识别部分", turn: 3)
