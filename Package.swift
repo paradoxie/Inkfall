@@ -2,24 +2,24 @@
 import PackageDescription
 
 let package = Package(
-    name: "ChromecastRemoteBridge",
+    name: "Inkfall",
     platforms: [
         .macOS(.v14)
     ],
     products: [
         .executable(
-            name: "ChromecastRemoteBridge",
-            targets: ["ChromecastRemoteBridge"]
+            name: "Inkfall",
+            targets: ["Inkfall"]
         )
     ],
     targets: [
         .executableTarget(
-            name: "ChromecastRemoteBridge",
-            path: "Sources/ChromecastRemoteBridge"
+            name: "Inkfall",
+            path: "Sources/Inkfall"
         ),
         .testTarget(
-            name: "ChromecastRemoteBridgeTests",
-            dependencies: ["ChromecastRemoteBridge"]
+            name: "InkfallTests",
+            dependencies: ["Inkfall"]
         )
     ]
 )

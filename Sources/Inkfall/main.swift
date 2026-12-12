@@ -45,16 +45,26 @@ private final class MainScheduler {
 // MARK: - Paths & Logger
 
 enum AppPaths {
-    static let dataDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".local/share/chromecast-remote-mac", isDirectory: true)
-    static var logURL: URL { dataDir.appendingPathComponent("bridge.log") }
-    static var launchAgentURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/com.marzer.chromecast-remote-bridge.plist")
+    static let identifier = Bundle.main.bundleIdentifier ?? "com.paradoxie.inkfall"
+    static let supportDir = supportDirectory(in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+
+    static func supportDirectory(in root: URL) -> URL {
+        let current = root.appendingPathComponent("Inkfall", isDirectory: true)
+        let legacy = root.appendingPathComponent("ChromecastRemoteBridge", isDirectory: true)
+        // 旧版仍可能持有听写锁或未完成的模型下载，升级时复用原目录。
+        if !FileManager.default.fileExists(atPath: current.path), FileManager.default.fileExists(atPath: legacy.path) { return legacy }
+        return current
     }
 
-    static func acquireForwardingLock(at file: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("ChromecastRemoteBridge/forward.lock")) throws -> FileHandle {
+    static let dataDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/Inkfall", isDirectory: true)
+    static var logURL: URL { dataDir.appendingPathComponent("Inkfall.log") }
+    static var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(identifier).plist")
+    }
+
+    static func acquireForwardingLock(at file: URL = supportDir.appendingPathComponent("forward.lock")) throws -> FileHandle {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fd = Darwin.open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -73,6 +83,19 @@ enum AppPaths {
         return true
     }
 
+    static func updateLoginItem(at url: URL, executable: URL, migrating: Bool = false) throws {
+        if migrating {
+            guard try hasLoginItem(at: url),
+                  let old = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any],
+                  old["Label"] as? String == identifier,
+                  old["ProgramArguments"] as? [String] == ["/Applications/ChromecastRemoteBridge.app/Contents/MacOS/ChromecastRemoteBridge"],
+                  old["RunAtLoad"] as? Bool == true, old["KeepAlive"] as? Bool == false, old.count == 4 else { return }
+        }
+        let plist: [String: Any] = ["Label": identifier, "ProgramArguments": [executable.path], "RunAtLoad": true, "KeepAlive": false]
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: url, options: .atomic)
+    }
+
     static func loginExecutable(in bundle: Bundle = .main) throws -> URL {
         let location = bundle.bundleURL.resolvingSymlinksInPath()
         guard location.pathExtension == "app", let executable = bundle.executableURL,
@@ -84,10 +107,10 @@ enum AppPaths {
     }
 }
 
-final class BridgeLogger {
-    static let shared = BridgeLogger()
+final class InkfallLogger {
+    static let shared = InkfallLogger()
     static let maximumBytes = 1_048_576
-    private let queue = DispatchQueue(label: "com.marzer.chromecast-remote-bridge.logger")
+    private let queue = DispatchQueue(label: "com.paradoxie.inkfall.logger")
     private let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -1895,7 +1918,7 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
         guard running else { return }
         if central.state == .poweredOn { connectIfAvailable(); return }
         clearConnection(); availableDevices = []; attempted.removeAll(); incompatible.removeAll()
-        if central.state == .unauthorized { BridgeLogger.shared.log("蓝牙权限未授权，遥控器语音暂不可用") }
+        if central.state == .unauthorized { InkfallLogger.shared.log("蓝牙权限未授权，遥控器语音暂不可用") }
     }
 
     func remoteDidWake() {
@@ -2186,7 +2209,7 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
 
 // MARK: - SwiftUI Settings View & ViewModel
 
-final class BridgeViewModel: ObservableObject {
+final class InkfallViewModel: ObservableObject {
     @Published var downloadToShow: QwenModel?
     @Published var isAccessibilityTrusted = false
     @Published var isDictationEnabled = true
@@ -2328,7 +2351,7 @@ private extension View {
 }
 
 struct SettingsRootView: View {
-    @ObservedObject var model: BridgeViewModel
+    @ObservedObject var model: InkfallViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2359,7 +2382,7 @@ struct SettingsRootView: View {
                         .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
                 }.frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("遥控器听写").font(.system(size: 15, weight: .semibold))
+                    Text("落字 · Inkfall").font(.system(size: 15, weight: .semibold))
                     HStack(spacing: 8) {
                         statusPill(color: model.voiceConnected ? .green : .orange, text: model.connectionText)
                         statusPill(color: model.isAccessibilityTrusted ? .blue : .orange,
@@ -2411,7 +2434,7 @@ struct SettingsRootView: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private lazy var statusMenuItem = menuItem("正在连接遥控器...", icon: "dot.radiowaves.left.and.right")
+    private lazy var statusMenuItem = menuItem("正在连接语音遥控器…", icon: "dot.radiowaves.left.and.right")
     private lazy var recoverDictationItem = menuItem("复制待取回的听写", #selector(copyUnconfirmedDictation))
     private lazy var correctDictationItem = menuItem("修改上一句听写…", #selector(editLastDictation))
     private lazy var retryDictationItem = menuItem("常用词重识别上一句…", #selector(retryLastDictation))
@@ -2419,11 +2442,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var accessibilityMenuItem = menuItem("授予辅助功能权限...", #selector(requestAccessibility), icon: "lock.shield")
     private lazy var launchAtLoginMenuItem = menuItem("开机自动启动", #selector(toggleLaunchAtLogin), icon: "sunrise")
 
-    private let viewModel: BridgeViewModel
+    private let viewModel: InkfallViewModel
     private lazy var settingsWindow: NSWindow = {
         let window = NSWindow(contentRect: .zero,
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Chromecast 听写设置"
+        window.title = "落字 · 听写设置"
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
         let content = NSHostingView(rootView: SettingsRootView(model: viewModel))
@@ -2473,10 +2496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictationTimeout = MainScheduler()
     private var accessibilityPoll = MainScheduler()
 
-    private static let duplicateLaunch = Notification.Name("com.marzer.chromecast-remote-bridge.duplicateLaunch")
+    private static let duplicateLaunch = Notification.Name("com.paradoxie.inkfall.duplicateLaunch")
     private var forwardingLock: FileHandle?
 
-    init(viewModel: BridgeViewModel = BridgeViewModel(), keyMonitor: RemoteKeyMonitor = RemoteKeyMonitor(),
+    init(viewModel: InkfallViewModel = InkfallViewModel(), keyMonitor: RemoteKeyMonitor = RemoteKeyMonitor(),
          voiceOverlay: RemoteVoiceOverlayController = RemoteVoiceOverlayController()) {
         self.viewModel = viewModel
         self.keyMonitor = keyMonitor
@@ -2486,7 +2509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func duplicateDidLaunch(_ notification: Notification) {
-        if !dictationBusy { voiceOverlay.showNoticeIfIdle("遥控器听写已在运行") }
+        if !dictationBusy { voiceOverlay.showNoticeIfIdle("落字已在运行") }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2503,13 +2526,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = (QwenModelStore.fast, QwenModelStore.accurate)
         setupMenuBar()
         viewModel.controller = self
+        if AppPaths.identifier == "com.marzer.chromecast-remote-bridge", launchAtLoginMenuItem.state == .on {
+            do { try AppPaths.updateLoginItem(at: AppPaths.launchAgentURL, executable: AppPaths.loginExecutable(), migrating: true) }
+            catch { persistenceFailed(error) }
+        }
         setupMonitors()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionBecameInactive), name: name, object: nil)
         }
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: true)
         lastTrustedState = trusted
-        BridgeLogger.shared.log("遥控器听写已启动，辅助功能权限 \(trusted ? "已授权" : "未授权")")
+        InkfallLogger.shared.log("落字已启动，辅助功能权限 \(trusted ? "已授权" : "未授权")")
         refreshStatusUI()
         accessibilityPoll.repeating(2.0) { [weak self] in
             self?.keyMonitor.retryAfterPermissionChange()
@@ -2523,7 +2550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         accessibilityPoll.cancel()
         cancelDictation(); keyMonitor.stop(); voiceMonitor.stop()
-        BridgeLogger.shared.log("ChromecastRemoteBridge 已退出")
+        InkfallLogger.shared.log("落字已退出")
     }
 
     private func menuItem(_ title: String, _ action: Selector? = nil, icon: String? = nil, key: String = "") -> NSMenuItem {
@@ -2536,9 +2563,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Chromecast 听写")
+            button.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "落字 · Inkfall")
             button.image?.isTemplate = true
-            button.toolTip = "Chromecast 听写"
+            button.toolTip = "落字 · Inkfall"
         }
 
         for item in [correctDictationItem, retryDictationItem, recoverDictationItem] { item.isHidden = true }
@@ -2552,7 +2579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             enabledMenuItem, accessibilityMenuItem,
             menuItem("听写设置…", #selector(openSettingsWindow), icon: "slider.horizontal.3", key: ","),
             launchAtLoginMenuItem, menuItem("查看运行日志", #selector(openLogFile), icon: "terminal"),
-            .separator(), menuItem("退出遥控器听写", #selector(quitApp), icon: "power", key: "q")
+            .separator(), menuItem("退出落字", #selector(quitApp), icon: "power", key: "q")
         ]
         statusItem.menu = menu
     }
@@ -2620,19 +2647,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let generation = self.dictationGeneration
             let destination = DictationTarget.Destination.capture()
             self.voiceOverlay.showWriting(entry.text)
-            self.queueDictationResult(turn) { bridge, epoch in
+            self.queueDictationResult(turn) { controller, epoch in
                 var receipt: DictationTarget.Insertion?
-                let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination, onConfirmed: { receipt = $0 }) { bridge.inputGeneration == epoch }
-                guard bridge.inputGeneration == epoch else { return }
+                let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination, onConfirmed: { receipt = $0 }) { controller.inputGeneration == epoch }
+                guard controller.inputGeneration == epoch else { return }
                 if delivery == .confirmed {
-                    bridge.recovery.remove(turn: turn)
-                    if bridge.recent?.turn == turn, bridge.recent?.original == entry.text { bridge.recent?.insertion = receipt }
+                    controller.recovery.remove(turn: turn)
+                    if controller.recent?.turn == turn, controller.recent?.original == entry.text { controller.recent?.insertion = receipt }
                 }
-                if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
-                if bridge.dictationPhase == .idle, bridge.dictationGeneration == generation {
-                    bridge.voiceOverlay.showDelivery(delivery, turn: turn)
+                if case .interrupted(let rest) = delivery { controller.recovery.save(rest, turn: turn) }
+                if controller.dictationPhase == .idle, controller.dictationGeneration == generation {
+                    controller.voiceOverlay.showDelivery(delivery, turn: turn)
                 } else if delivery.recoveryReason != nil {
-                    bridge.voiceOverlay.deferRecovery(turn)
+                    controller.voiceOverlay.deferRecovery(turn)
                 }
             }
         }
@@ -2739,7 +2766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.dictationManager.warmUp()
             self.lastAudioAt = Date()
             self.viewModel.lastSignalSummary = self.voiceMonitor.hasReceivedAudio ? "遥控器麦克风 → 正在聆听..." : "正在等待遥控器音频"
-            BridgeLogger.shared.log("开始遥控器麦克风听写")
+            InkfallLogger.shared.log("开始遥控器麦克风听写")
             self.dictationTimeout.repeating(2) { [weak self] in
                 if let self, Date().timeIntervalSince(self.lastAudioAt) >= 8 { self.stopRemoteDictation() }
             }
@@ -2822,9 +2849,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recovery.save(recovered, turn: turn, incomplete: true)
                 if showStatus { voiceOverlay.showSpeechFailure(message, hint: hint, recoveredTurn: turn, containsPreview: containsPreview) }
                 else { voiceOverlay.deferRecovery(turn) }
-                queueDictationResult(turn) { bridge, _ in
-                    bridge.recent = RecentDictation(turn: turn, segments: [], style: style, original: recovered, insertion: nil)
-                    bridge.viewModel.lastSignalSummary = "\(message)，可从菜单取回已识别内容"
+                queueDictationResult(turn) { controller, _ in
+                    controller.recent = RecentDictation(turn: turn, segments: [], style: style, original: recovered, insertion: nil)
+                    controller.viewModel.lastSignalSummary = "\(message)，可从菜单取回已识别内容"
                 }
             } else {
                 if showStatus { voiceOverlay.showSpeechFailure(message, hint: hint) }
@@ -2836,33 +2863,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .text(let transcript):
             let text = expansion ?? transcript
             if showStatus { voiceOverlay.showWriting(text) }
-            queueDictationResult(turn) { bridge, epoch in
-                let previousTurn = bridge.recent
+            queueDictationResult(turn) { controller, epoch in
+                let previousTurn = controller.recent
                 let joinClauses = expansion == nil && style == .chat && previousTurn?.style == .chat && previousTurn.map {
                     DictationPunctuation.follows(turn: turn, previous: $0.turn, pause: pause)
                 } == true
                 var receipt: DictationTarget.Insertion?
                 let delivery = await SystemEventPoster.pasteText(text, to: destination, after: previousTurn?.insertion, joinClauses: joinClauses,
-                                                                onConfirmed: { receipt = $0 }) { bridge.inputGeneration == epoch }
-                guard bridge.inputGeneration == epoch else { return }
-                bridge.recent = RecentDictation(turn: turn, segments: expansion == nil ? segments : [], style: expansion == nil ? style : .original, original: text, insertion: receipt)
-                let canRetry = bridge.canRetryLastDictation
+                                                                onConfirmed: { receipt = $0 }) { controller.inputGeneration == epoch }
+                guard controller.inputGeneration == epoch else { return }
+                controller.recent = RecentDictation(turn: turn, segments: expansion == nil ? segments : [], style: expansion == nil ? style : .original, original: text, insertion: receipt)
+                let canRetry = controller.canRetryLastDictation
                 if let reason = delivery.recoveryReason {
                     let remaining: String
                     if case .interrupted(let suffix) = delivery { remaining = suffix } else { remaining = text }
-                    bridge.recovery.save(remaining, turn: turn)
-                    bridge.viewModel.lastSignalSummary = "\(reason.rawValue)，可从菜单取回听写"
+                    controller.recovery.save(remaining, turn: turn)
+                    controller.viewModel.lastSignalSummary = "\(reason.rawValue)，可从菜单取回听写"
                 } else {
-                    bridge.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
+                    controller.viewModel.lastSignalSummary = "落字 → 已输入 \(text.count) 个字符"
                 }
-                if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
-                    bridge.voiceOverlay.showDelivery(delivery, turn: turn, canRetry: canRetry)
+                if controller.dictationPhase == .idle, controller.dictationGeneration == turn {
+                    controller.voiceOverlay.showDelivery(delivery, turn: turn, canRetry: canRetry)
                 } else if delivery.recoveryReason != nil {
-                    bridge.voiceOverlay.deferRecovery(turn)
+                    controller.voiceOverlay.deferRecovery(turn)
                 }
             }
         }
-        BridgeLogger.shared.log("遥控器听写结束")
+        InkfallLogger.shared.log("落字听写结束")
         refreshStatusUI()
     }
 
@@ -3051,7 +3078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         expireDictation()
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: false)
         if let prev = lastTrustedState, prev != trusted {
-            BridgeLogger.shared.log("辅助功能权限变更: \(trusted ? "已授权" : "未授权")")
+            InkfallLogger.shared.log("辅助功能权限变更: \(trusted ? "已授权" : "未授权")")
         }
         lastTrustedState = trusted
 
@@ -3115,15 +3142,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if try AppPaths.hasLoginItem(at: agentURL) {
                 try FileManager.default.removeItem(at: agentURL)
                 launchAtLoginMenuItem.state = .off
-                BridgeLogger.shared.log("已关闭开机自动启动")
+                InkfallLogger.shared.log("已关闭开机自动启动")
             } else {
-                let executable = try AppPaths.loginExecutable()
-                try FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let plist: [String: Any] = ["Label": "com.marzer.chromecast-remote-bridge",
-                                            "ProgramArguments": [executable.path], "RunAtLoad": true, "KeepAlive": false]
-                try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: agentURL, options: .atomic)
+                try AppPaths.updateLoginItem(at: agentURL, executable: AppPaths.loginExecutable())
                 launchAtLoginMenuItem.state = .on
-                BridgeLogger.shared.log("已开启开机自动启动")
+                InkfallLogger.shared.log("已开启开机自动启动")
             }
         } catch {
             launchAtLoginMenuItem.state = (try? AppPaths.hasLoginItem(at: agentURL)) == true ? .on : .off

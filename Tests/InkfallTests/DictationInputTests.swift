@@ -2,9 +2,9 @@ import AppKit
 import Carbon
 import IOKit.hid
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
-final class BridgeInputTests: XCTestCase {
+final class DictationInputTests: XCTestCase {
     func testOnlySupportedBluetoothHardwareMatches() {
         let matches = ChromecastRemote.hidMatches
         XCTAssertEqual(Set(matches.compactMap { $0[kIOHIDTransportKey] as? String }), ["Bluetooth", "BluetoothLowEnergy"])
@@ -50,7 +50,7 @@ final class BridgeInputTests: XCTestCase {
 
     func testConnectionStatusDependsOnVoiceEvenWithoutHIDPermission() {
         let monitor = RemoteKeyMonitor()
-        let model = BridgeViewModel()
+        let model = InkfallViewModel()
         monitor.onStatusChanged = { model.keyState = $0 }
         XCTAssertEqual(model.connectionText, "语音未连接")
         monitor.deviceAdded(1, result: kIOReturnNotPermitted)
@@ -528,10 +528,10 @@ final class BridgeInputTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("test.log")
-        let limit = BridgeLogger.maximumBytes
-        try BridgeLogger.append(Data(repeating: 1, count: limit), to: url)
-        try BridgeLogger.append(Data([2]), to: url)
-        try BridgeLogger.append(Data(repeating: 3, count: limit + 1), to: url)
+        let limit = InkfallLogger.maximumBytes
+        try InkfallLogger.append(Data(repeating: 1, count: limit), to: url)
+        try InkfallLogger.append(Data([2]), to: url)
+        try InkfallLogger.append(Data(repeating: 3, count: limit + 1), to: url)
         XCTAssertEqual(try Data(contentsOf: url), Data([2]))
     }
 

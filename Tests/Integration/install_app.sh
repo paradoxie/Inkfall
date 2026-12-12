@@ -2,19 +2,19 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")/../.." && pwd)"
-work="$(mktemp -d -t bridge-install-test)"
+work="$(mktemp -d -t inkfall-install-test)"
 cleanup() {
     local stamp version pid
-    for stamp in "$work"/{target,other,empty}/running; do
+    for stamp in "$work"/{target,other,empty,upgrade}/running; do
         if [[ -s "$stamp" ]]; then
             read -r version pid < "$stamp"
-            case "$(ps -p "$pid" -o comm= || true)" in *"$work"*/Fixture.app/Contents/MacOS/Fixture) kill "$pid" 2>/dev/null || true ;; esac
+            case "$(ps -p "$pid" -o comm= || true)" in *"$work"*/*.app/Contents/MacOS/Fixture) kill "$pid" 2>/dev/null || true ;; esac
         fi
     done
     rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work"/{target,other,empty}
+mkdir -p "$work"/{target,other,empty,upgrade}
 app=Fixture.app
 target="$work/target/$app"
 cat > "$work/main.swift" <<'SWIFT'
@@ -28,7 +28,7 @@ app.run()
 SWIFT
 xcrun swiftc "$work/main.swift" -o "$work/Fixture"
 xcrun swiftc "$project/scripts/install_app.swift" -o "$work/install"
-identifier="local.bridge.install-test.$(uuidgen)"
+identifier="local.inkfall.install-test.$(uuidgen)"
 for version in 1 2 3; do
     bundle="$work/$version/$app"
     mkdir -p "$bundle/Contents/MacOS"
@@ -66,6 +66,19 @@ wait "$upgrade_pid" || true
 read -r version current_pid < "$work/target/running"
 [[ "$version" == 2 ]]
 kill -0 "$other_pid"
+original="$work/upgrade/ChromecastRemoteBridge.app"
+renamed="$work/upgrade/Inkfall.app"
+"$work/install" "$work/1/$app" "$original"
+if "$work/install" "$work/3/$app" "$renamed"; then exit 1; fi
+[[ ! -e "$renamed" && -d "$original" ]]
+read -r version original_pid < "$work/upgrade/running"
+[[ "$version" == 1 ]]
+kill -0 "$original_pid"
+"$work/install" "$work/2/$app" "$renamed"
+[[ ! -e "$original" && -d "$renamed" ]]
+read -r version renamed_pid < "$work/upgrade/running"
+[[ "$version" == 2 && "$original_pid" != "$renamed_pid" ]]
+kill -0 "$renamed_pid" "$other_pid"
 plutil -replace CFBundleVersion -string invalid "$work/1/$app/Contents/Info.plist"
 if "$work/install" "$work/1/$app" "$target"; then exit 1; fi
 kill -0 "$current_pid"
@@ -80,4 +93,4 @@ done
 kill -0 "$restored_pid" "$other_pid"
 if "$work/install" "$work/3/$app" "$work/empty/$app"; then exit 1; fi
 [[ ! -e "$work/empty/$app" ]]
-echo "首次安装、中断恢复、遗留备份清理、签名拒绝、回滚及同名副本隔离通过"
+echo "首次安装、改名升级、中断恢复、遗留备份清理、签名拒绝、回滚及同名副本隔离通过"

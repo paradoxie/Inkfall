@@ -1,5 +1,5 @@
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class DictationShortcutTests: XCTestCase {
     let reply = DictationShortcut(name: "交付说明", text: "周五不要付款。\n\n金额为 1,280 元。👩‍💻")

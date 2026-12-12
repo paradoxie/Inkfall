@@ -38,8 +38,7 @@ enum QwenModel: String {
 
     var title: String { spec.title }
     var directory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ChromecastRemoteBridge/Models/\(spec.folder)")
+        AppPaths.supportDir.appendingPathComponent("Models/\(spec.folder)")
     }
     var files: [QwenModelDownload.File] { Self.tokenizer + [spec.config, spec.weights] }
     var sources: [URL] {
@@ -254,7 +253,7 @@ final class QwenSpeech {
         return sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, nil, 0) == 0 && cores >= 6 ? 6 : 4
     }()
     // 原生库共用工作线程和计算缓冲区，模型切换、推理和释放必须依次执行。
-    private static let queue = DispatchQueue(label: "ChromecastRemoteBridge.qwen", qos: .userInitiated)
+    private static let queue = DispatchQueue(label: "com.paradoxie.inkfall.qwen", qos: .userInitiated)
     private let libraryURL: URL
     private let modelFiles: (QwenModel) -> (directory: URL, files: [QwenModelDownload.File])
     private var currentModel: QwenModel?

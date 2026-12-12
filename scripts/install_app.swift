@@ -28,6 +28,7 @@ private struct InstallTransaction: Codable {
     let identifier: String
     let previous: UInt64?
     let wasRunning: Bool
+    let migrating: Bool?
     var replacement: UInt64?
     var committed = false
 }
@@ -56,44 +57,54 @@ func install(_ source: URL, at target: URL) throws {
     let staging = parent.appendingPathComponent(".\(target.lastPathComponent)-transaction")
     let staged = staging.appendingPathComponent(target.lastPathComponent)
     let journal = staging.appendingPathComponent("transaction.json")
-    let installedPath = target.resolvingSymlinksInPath().standardizedFileURL.path
+    let legacy = parent.appendingPathComponent("ChromecastRemoteBridge.app")
 
-    func running() -> [NSRunningApplication] {
-        NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
+    func running(_ url: URL) -> [NSRunningApplication] {
+        let installedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter {
             !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == installedPath
         }
     }
-    func stop() throws {
-        for app in running() { kill(app.processIdentifier, SIGTERM) }
-        guard waitFor(5, until: { running().isEmpty }) else { throw InstallFailure("应用未能正常退出") }
+    func stop(_ url: URL) throws {
+        for app in running(url) { kill(app.processIdentifier, SIGTERM) }
+        guard waitFor(5, until: { running(url).isEmpty }) else { throw InstallFailure("应用未能正常退出") }
     }
     func publish(overwriting: Bool) throws {
         guard renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, target.path, UInt32(overwriting ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
-    func launch() throws -> pid_t {
-        try run("/usr/bin/open", ["-g", "-n", target.path])
-        guard waitFor(8, until: { running().contains(where: \.isFinishedLaunching) }),
-              let pid = running().first(where: \.isFinishedLaunching)?.processIdentifier else { throw InstallFailure("应用未能启动") }
+    func launch(_ url: URL) throws -> pid_t {
+        try run("/usr/bin/open", ["-g", "-n", url.path])
+        guard waitFor(8, until: { running(url).contains(where: \.isFinishedLaunching) }),
+              let pid = running(url).first(where: \.isFinishedLaunching)?.processIdentifier else { throw InstallFailure("应用未能启动") }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
-        guard running().contains(where: { $0.processIdentifier == pid }) else { throw InstallFailure("应用启动后退出") }
+        guard running(url).contains(where: { $0.processIdentifier == pid }) else { throw InstallFailure("应用启动后退出") }
         return pid
     }
     func record(_ state: InstallTransaction) throws { try JSONEncoder().encode(state).write(to: journal, options: .atomic) }
     func recover(_ state: InstallTransaction) throws {
         guard state.identifier == identifier else { throw InstallFailure("安装事务属于其他应用") }
+        let original = state.migrating == true ? legacy : target
         let current = try inode(target)
         if let replacement = state.replacement, current == replacement {
             if !state.committed {
-                try stop()
+                try stop(target)
                 if let previous = state.previous {
                     guard try inode(staged) == previous else { throw InstallFailure("备份不匹配，已保留安装事务") }
                     try publish(overwriting: true)
                 } else { try fm.moveItem(at: target, to: staged) }
             }
-        } else if current != state.previous { throw InstallFailure("安装位置已经改变，已保留备份") }
-        if !state.committed, state.wasRunning, running().isEmpty { _ = try launch() }
+        } else if current != state.previous && !(state.migrating == true && current == nil) {
+            throw InstallFailure("安装位置已经改变，已保留备份")
+        }
+        if !state.committed {
+            if state.migrating == true, try inode(target) == state.previous {
+                try fm.moveItem(at: target, to: legacy)
+            }
+            guard try inode(original) == state.previous else { throw InstallFailure("原应用已改变，已保留备份") }
+            if state.wasRunning, running(original).isEmpty { _ = try launch(original) }
+        }
         try fm.removeItem(at: staging)
     }
 
@@ -105,9 +116,12 @@ func install(_ source: URL, at target: URL) throws {
             try fm.removeItem(at: staging)
         }
     }
-    let previous = try inode(target)
-    if previous != nil, Bundle(url: target)?.bundleIdentifier != identifier { throw InstallFailure("安装位置已被其他项目占用") }
-    var state = InstallTransaction(identifier: identifier, previous: previous, wasRunning: !running().isEmpty)
+    let migrating = target.lastPathComponent == "Inkfall.app" && !fm.fileExists(atPath: target.path)
+        && fm.fileExists(atPath: legacy.path) && Bundle(url: legacy)?.bundleIdentifier == identifier
+    let original = migrating ? legacy : target
+    let previous = try inode(original)
+    if previous != nil, Bundle(url: original)?.bundleIdentifier != identifier { throw InstallFailure("安装位置已被其他项目占用") }
+    var state = InstallTransaction(identifier: identifier, previous: previous, wasRunning: !running(original).isEmpty, migrating: migrating)
     try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
         try record(state)
@@ -115,9 +129,10 @@ func install(_ source: URL, at target: URL) throws {
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path])
         state.replacement = try inode(staged)
         try record(state)
-        try stop()
+        try stop(original)
+        if migrating { try fm.moveItem(at: legacy, to: target) }
         try publish(overwriting: previous != nil)
-        let pid = try launch()
+        let pid = try launch(target)
         state.committed = true
         try record(state)
         try fm.removeItem(at: staging)

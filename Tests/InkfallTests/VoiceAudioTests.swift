@@ -1,7 +1,7 @@
 import CoreBluetooth
 import Foundation
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class VoiceAudioTests: XCTestCase {
     private let payload = Data([0x71, 0x8F, 0x25])

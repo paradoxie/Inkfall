@@ -2,7 +2,7 @@ import AppKit
 import IOKit
 import SwiftUI
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class VoiceOverlayTests: XCTestCase {
     func testActiveStagesCanBeDistinguishedWithMotionDisabled() {
@@ -368,27 +368,27 @@ final class VoiceOverlayTests: XCTestCase {
         let overlay = RemoteVoiceOverlayController(visibleFrame: { NSRect(x: -96_000, y: 0, width: 1000, height: 800) })
         defer { overlay.hideImmediately() }
 
-        overlay.showNoticeIfIdle("遥控器听写已在运行")
-        XCTAssertEqual(overlay.model.state, .notice("遥控器听写已在运行"))
+        overlay.showNoticeIfIdle("落字已在运行")
+        XCTAssertEqual(overlay.model.state, .notice("落字已在运行"))
         overlay.showNoticeIfIdle("语音已连接")
         XCTAssertEqual(overlay.model.state, .notice("语音已连接"))
 
         overlay.showRecovery(turn: 2, reason: .unconfirmed, canRetry: true)
-        overlay.showNoticeIfIdle("遥控器听写已在运行")
+        overlay.showNoticeIfIdle("落字已在运行")
         XCTAssertEqual(overlay.model.state, .recoverable(turn: 2, reason: .unconfirmed))
 
         overlay.present(.review(original: "旧句", candidate: "新句", canReplace: true, note: nil))
-        overlay.showNoticeIfIdle("遥控器听写已在运行")
+        overlay.showNoticeIfIdle("落字已在运行")
         XCTAssertEqual(overlay.model.state, .review(original: "旧句", candidate: "新句", canReplace: true, note: nil))
 
         overlay.showRecording()
-        overlay.showNoticeIfIdle("遥控器听写已在运行")
+        overlay.showNoticeIfIdle("落字已在运行")
         XCTAssertEqual(overlay.model.state, .recording)
 
         overlay.showWriting("测试完成")
         overlay.showDelivery(.confirmed, turn: 2, canRetry: true)
         XCTAssertEqual(overlay.model.state, .hidden)
-        overlay.showNoticeIfIdle("遥控器听写已在运行")
-        XCTAssertEqual(overlay.model.state, .notice("遥控器听写已在运行"))
+        overlay.showNoticeIfIdle("落字已在运行")
+        XCTAssertEqual(overlay.model.state, .notice("落字已在运行"))
     }
 }

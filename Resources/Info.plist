@@ -3,32 +3,34 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Inkfall</string>
     <key>CFBundleExecutable</key>
-    <string>ChromecastRemoteBridge</string>
+    <string>Inkfall</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.marzer.chromecast-remote-bridge</string>
+    <string>com.paradoxie.inkfall</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>ChromecastRemoteBridge</string>
+    <string>Inkfall</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0.21</string>
     <key>CFBundleVersion</key>
-    <string>40</string>
+    <string>41</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>用于监听 Chromecast 遥控器的语音按键与蓝牙麦克风音频信号。</string>
+    <string>Inkfall uses Bluetooth to receive voice button presses and audio from your Chromecast remote.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>用于将 Chromecast 遥控器自带麦克风采集的语音实时转换为文字并输入。</string>
+    <string>Inkfall uses on-device speech recognition to turn your voice into text at the cursor.</string>
 </dict>
 </plist>

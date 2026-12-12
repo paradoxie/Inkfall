@@ -1,6 +1,6 @@
 import CoreBluetooth
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class DictationPipelineTests: XCTestCase {
     func testSetupFailureStopsOncePreservesPartialAndRetriesOnTheNextPress() {

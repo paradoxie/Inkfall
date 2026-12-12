@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class DictationPasteboardTests: XCTestCase {
     private var board: NSPasteboard!

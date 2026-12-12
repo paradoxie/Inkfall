@@ -1,7 +1,7 @@
 import AppKit
 import Carbon
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class WebEditorTests: XCTestCase {
     @MainActor func testGeneratedPlaceholderAndRealDraftInABackgroundBrowser() async throws {
@@ -16,10 +16,10 @@ final class WebEditorTests: XCTestCase {
         <!doctype html><meta charset="utf-8">
         <style>.hint::before { content: attr(data-hint); float: left; height: 0; pointer-events: none }</style>
         <div id="history" style="max-height:100px;overflow:auto"></div>
-        <div id="bridge-editor" contenteditable="true" role="textbox"><p class="hint" data-hint="这是测试提示"><br></p></div>
+        <div id="inkfall-editor" contenteditable="true" role="textbox"><p class="hint" data-hint="这是测试提示"><br></p></div>
         <script>
         document.getElementById("history").innerHTML = "<p>历史消息</p>".repeat(500);
-        const field = document.getElementById("bridge-editor");
+        const field = document.getElementById("inkfall-editor");
         function caret() {
             field.focus();
             getSelection().collapse(field.firstElementChild, 0);
@@ -93,7 +93,7 @@ final class WebEditorTests: XCTestCase {
             var queue = [app], seen = Set<AXUIElement>()
             while let node = queue.popLast(), seen.count < 600 {
                 guard seen.insert(node).inserted else { continue }
-                if attr(node, "AXDOMIdentifier") as? String == "bridge-editor" { return node }
+                if attr(node, "AXDOMIdentifier") as? String == "inkfall-editor" { return node }
                 queue += attr(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
             }
             return nil
@@ -165,8 +165,8 @@ final class WebEditorTests: XCTestCase {
 
     @MainActor func testMultilineCorrectionContinuationAndCaretChangeInAnIsolatedWebEditor() async throws {
         // --app 会自行激活窗口，即使 Launch Services 要求后台启动，实体键盘仍可能写入测试页。
-        try XCTSkipUnless(getenv("CI").map { String(cString: $0) } == "true" || getenv("BRIDGE_CHROME_UI_TEST").map { String(cString: $0) } == "1",
-                          "Chrome 需要专用图形会话；可在该会话用 BRIDGE_CHROME_UI_TEST=1 运行")
+        try XCTSkipUnless(getenv("CI").map { String(cString: $0) } == "true" || getenv("INKFALL_CHROME_UI_TEST").map { String(cString: $0) } == "1",
+                          "Chrome 需要专用图形会话；可在该会话用 INKFALL_CHROME_UI_TEST=1 运行")
         let chrome = URL(fileURLWithPath: "/Applications/Google Chrome.app")
         let fm = FileManager.default
         try XCTSkipUnless(fm.fileExists(atPath: chrome.path) && SystemEventPoster.isAccessibilityTrusted() && !IsSecureEventInputEnabled(),

@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "落字";
+"CFBundleName" = "落字";
+"NSBluetoothAlwaysUsageDescription" = "落字透過藍牙接收 Chromecast 遙控器的語音按鍵及麥克風音訊。";
+"NSSpeechRecognitionUsageDescription" = "落字使用本機語音辨識，將語音轉為文字並輸入到游標處。";

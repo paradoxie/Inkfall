@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "Inkfall";
+"CFBundleName" = "Inkfall";
+"NSBluetoothAlwaysUsageDescription" = "Inkfall uses Bluetooth to receive voice button presses and audio from your Chromecast remote.";
+"NSSpeechRecognitionUsageDescription" = "Inkfall uses on-device speech recognition to turn your voice into text at the cursor.";

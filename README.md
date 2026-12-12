@@ -1,6 +1,10 @@
-# ChromecastRemoteBridge
+# 落字 · Inkfall
 
-使用 **Chromecast 语音遥控器** 在 Mac 上听写。按住语音键说话，松开后文字会写入当前光标位置。短按一次开始，再按一次结束。
+用 **Chromecast 语音遥控器** 在 Mac 上听写。按住语音键说话，松开后，文字就落在光标处。也可以短按一次开始，再按一次结束。
+
+Inkfall turns speech from a compatible Chromecast remote into text at your cursor on macOS. Audio stays on your Mac.
+
+[安装落字](#从源码安装) · [支持的遥控器](#系统要求与硬件说明) · [致谢](#致谢)
 
 ---
 
@@ -78,23 +82,21 @@
 
 ---
 
-## 直接下载安装（免编译）
+## 版本与下载
 
-1.0.13 的 Apple 芯片版安装包已用 Developer ID 签名并通过 Apple 公证，适用于 macOS 14.0 及以上版本。打开 DMG 后将 App 拖入「应用程序」即可安装。
+[落字 · Inkfall](https://github.com/paradoxie/Inkfall) 现由独立仓库维护。当前版本请[从源码安装](#从源码安装)，后续安装包见 [Inkfall Releases](https://github.com/paradoxie/Inkfall/releases)。
 
-[下载公证版 DMG](https://github.com/paradoxie/ChromecastRemoteBridge/releases/download/v1.0.13/ChromecastRemoteBridge-1.0.13-macOS-arm64.dmg) · [1.0.13 更新说明](docs/releases/1.0.13.md) · [GitHub Releases](https://github.com/paradoxie/ChromecastRemoteBridge/releases)
-
-当前源码版只处理语音听写。旧版按键配置不会被读取、修改或删除。听写恢复、光标保护和模型切换见 [1.0.21 更新说明](docs/releases/1.0.21.md)。
+改名前的 1.0.12 和 1.0.13 安装包保留在[原 fork 的发布页](https://github.com/paradoxie/ChromecastRemoteBridge/releases)。落字专注于听写，保留旧版的按键配置，不读取或修改它。听写恢复、光标保护和模型切换见 [1.0.21 更新说明](docs/releases/1.0.21.md)。
 
 ---
 
-## 快速构建与安装（从源码）
+## 从源码安装
 
 1. 克隆仓库：
 
 ```bash
-git clone https://github.com/paradoxie/ChromecastRemoteBridge.git
-cd ChromecastRemoteBridge
+git clone https://github.com/paradoxie/Inkfall.git
+cd Inkfall
 ```
 
 2. 运行一键编译、签名与安装脚本：
@@ -104,9 +106,9 @@ chmod +x scripts/build_and_install.sh
 ./scripts/build_and_install.sh
 ```
 
-首次构建会下载并校验固定版本的 Qwen 原生推理库源码。脚本编译、签名并安装到 `/Applications/ChromecastRemoteBridge.app` 后启动应用。安装时可用 `SIGN_IDENTITY` 指定证书，默认优先读取本机项目配置。运行 `./scripts/build_and_install.sh --package` 可生成用于本地测试的临时签名 DMG。
+首次构建会下载并校验固定版本的 Qwen 原生推理库源码。脚本编译、签名并安装到 `/Applications/Inkfall.app` 后启动应用。安装时可用 `SIGN_IDENTITY` 指定证书，默认优先读取本机项目配置。运行 `./scripts/build_and_install.sh --package` 可生成用于本地测试的临时签名 DMG。
 
-覆盖安装会先校验签名，再原子交换应用。若新版本启动失败，脚本会恢复旧版，并在旧版原先运行时重新启动它。可用 `bash Tests/Integration/install_app.sh` 在临时目录验证升级与回滚。
+首次安装使用 `com.paradoxie.inkfall`。用脚本在本机覆盖升级时，已安装的旧版沿用原应用标识，以便在使用同一签名时保留设置和系统授权。安装器先校验签名，再替换应用。若启动失败，会恢复旧名称和原路径，并按原先的运行状态重启。可用 `bash Tests/Integration/install_app.sh` 在临时目录验证升级与回滚。
 
 准确模式随 App 附带听写用的预编译 Metal 运算。常规构建直接使用仓库内的资源。维护者更新解码器时，可用 Xcode Metal 工具链运行 `bash scripts/prepare_dictation_kernels.sh .build/qwen-native/mlx-0.25.2/mac14-arm64.whl Native/DictationKernels.metallib.gz` 重建资源，再校验构建脚本中的 SHA-256。[MLX 0.25.2 GPU 运算](https://github.com/ml-explore/mlx/tree/v0.25.2/mlx/backend/metal)
 
@@ -115,7 +117,9 @@ chmod +x scripts/build_and_install.sh
 运行 `swift test` 可执行应用回归测试。在 Apple 芯片 Mac 上下载准确模型后，可用合成普通话验证 1.7B 的 GPU 听写、常用词和流式文字回调。
 
 ```bash
-bash scripts/build_qwen_runtime.sh --test-model "$HOME/Library/Application Support/ChromecastRemoteBridge/Models/Qwen3-ASR-1.7B-4bit-78a389c"
+support="$HOME/Library/Application Support/Inkfall"
+[[ -d "$support" ]] || support="$HOME/Library/Application Support/ChromecastRemoteBridge"
+bash scripts/build_qwen_runtime.sh --test-model "$support/Models/Qwen3-ASR-1.7B-4bit-78a389c"
 ```
 
 > 也可以直接用 Xcode 打开目录中的 `Package.swift` 进行调试与二次开发。
@@ -124,15 +128,19 @@ bash scripts/build_qwen_runtime.sh --test-model "$HOME/Library/Application Suppo
 
 ## 目录结构与运行数据
 
-- `Sources/ChromecastRemoteBridge/main.swift` 负责蓝牙语音、音频解码、听写浮层与设置。
+- `Sources/Inkfall/main.swift` 负责蓝牙语音、音频解码、听写浮层与设置。
 - `Resources/Info.plist`：应用 Bundle 配置与系统权限说明
 - `Package.swift`：SwiftPM 工程描述文件
 - `scripts/build_and_install.sh`：一键编译、签名、安装与启动脚本
 - `assets/remote-layout.jpg`：适配遥控器外观与语音键示意图
 
-本地运行日志位于 `~/.local/share/chromecast-remote-mac/bridge.log`。
+新安装的模型位于 `~/Library/Application Support/Inkfall/Models`。从旧版升级时会复用原模型目录，无需重新下载。运行日志位于 `~/Library/Logs/Inkfall/Inkfall.log`。
 
 ---
+
+## 致谢
+
+感谢 [Mazrer](https://github.com/Mazrer) 开源 [ChromecastRemoteBridge](https://github.com/Mazrer/ChromecastRemoteBridge)。原项目打通了从遥控器蓝牙收音、语音解码到 Mac 光标输入的流程。落字在此基础上加入了 Qwen 离线听写，并改进了实时预览和光标写入。仓库保留了原项目的提交历史和 MIT 版权声明。
 
 ## 开源协议
 

@@ -1,6 +1,6 @@
 import Darwin
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 final class RecognitionRecoveryTests: XCTestCase {
     func testSystemDictationErrorsOfferTheRightRecovery() {

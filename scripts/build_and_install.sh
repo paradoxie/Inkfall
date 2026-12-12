@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="ChromecastRemoteBridge"
+APP_NAME="Inkfall"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
 RELEASE_DIR="${ROOT_DIR}/.release-local"
 case "${1:-}" in
@@ -24,7 +24,7 @@ elif [[ -z "${SIGN_IDENTITY:-}" ]]; then
     SIGN_IDENTITY="${AUTO_IDENTITY:--}"
   fi
 fi
-TMP_BUILD_DIR="$(mktemp -d -t ChromecastRemoteBridge-build)"
+TMP_BUILD_DIR="$(mktemp -d -t Inkfall-build)"
 trap 'rm -rf "$TMP_BUILD_DIR"' EXIT
 
 mkdir -p "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/MacOS"
@@ -39,15 +39,23 @@ swiftc \
   -framework CoreBluetooth \
   -framework IOKit \
   -framework ApplicationServices \
-  -framework ServiceManagement \
   -framework Speech \
   -framework AVFoundation \
-  "${ROOT_DIR}"/Sources/ChromecastRemoteBridge/*.swift \
+  "${ROOT_DIR}"/Sources/Inkfall/*.swift \
   -o "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
 
 cp "${ROOT_DIR}/Resources/Info.plist" "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/Info.plist"
+cp -R "${ROOT_DIR}/Resources/"*.lproj "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/Resources/"
 
 app_path="${TMP_BUILD_DIR}/${APP_NAME}.app"
+if [[ -z "${1:-}" ]]; then
+  installed="$APP_BUNDLE"
+  [[ -d "$installed" ]] || installed="/Applications/ChromecastRemoteBridge.app"
+  if [[ -d "$installed" && "$(plutil -extract CFBundleIdentifier raw "$installed/Contents/Info.plist" 2>/dev/null || true)" == "com.marzer.chromecast-remote-bridge" ]]; then
+    # 本机覆盖升级沿用已授权的应用标识，发行包始终使用新标识。
+    plutil -replace CFBundleIdentifier -string com.marzer.chromecast-remote-bridge "$app_path/Contents/Info.plist"
+  fi
+fi
 if [[ -d "${ROOT_DIR}/Resources/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
   echo "正在编译应用图标..."
   if ! icon_log="$(xcrun actool "${ROOT_DIR}/Resources/AppIcon.icon" \
@@ -94,6 +102,7 @@ if [[ "${1:-}" == --notarize || "${1:-}" == --package ]]; then
   hdiutil create -quiet -volname "$APP_NAME" -srcfolder "${TMP_BUILD_DIR}/image" -format ULMO "$image_path"
   if [[ "$1" == --package ]]; then
     hdiutil verify -quiet "$image_path"
+    mkdir -p "${ROOT_DIR}/dist"
     install -S -m 644 "$image_path" "${ROOT_DIR}/dist/${APP_NAME}-macOS-arm64.dmg"
     exit 0
   fi

@@ -1,6 +1,6 @@
 import CryptoKit
 import XCTest
-@testable import ChromecastRemoteBridge
+@testable import Inkfall
 
 private struct DownloadReply {
     var status: Int = 200
