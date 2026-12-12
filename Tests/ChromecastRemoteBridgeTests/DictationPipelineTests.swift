@@ -250,6 +250,56 @@ final class DictationPipelineTests: XCTestCase {
         }
     }
 
+    func testPreviewCadenceStaysBoundedThroughoutContinuousSpeech() throws {
+        var ends: [Int] = []
+        let pipeline = DictationPipeline { samples, _, progress, done in
+            if progress != nil { ends.append(samples.count) }
+            done(.text("持续听写"))
+        }
+        pipeline.begin()
+        let packet = Array(repeating: Float(0.08), count: 320)
+        for _ in 0..<600 { pipeline.append(packet) }
+        XCTAssertEqual(ends.first, 4_800)
+        XCTAssertLessThan(12 * 16_000 - (try XCTUnwrap(ends.last)), 9_600)
+        for (start, end) in zip(ends, ends.dropFirst()) {
+            XCTAssertTrue((5_120...9_600).contains(end - start))
+        }
+        pipeline.finish()
+    }
+
+    func testFirstPreviewCountsFromSpeechAndReleaseStillIncludesAllAudio() {
+        let silence = Array(repeating: Float.zero, count: 8_000)
+        let speech = Array(repeating: Float(0.08), count: 4_800)
+        var previews: [Int] = [], final: [Float] = []
+        let pipeline = DictationPipeline { samples, _, progress, done in
+            if progress != nil { previews.append(samples.count) } else { final = samples }
+            done(.text("今天"))
+        }
+        pipeline.begin()
+        pipeline.append(silence)
+        pipeline.append(Array(speech.dropLast()))
+        XCTAssertTrue(previews.isEmpty)
+        pipeline.append([0.08])
+        XCTAssertEqual(previews, [silence.count + speech.count])
+        pipeline.append([0.07])
+        pipeline.finish()
+        XCTAssertEqual(final, silence + speech + [0.07])
+    }
+
+    func testSlowPreviewSkipsBacklogAndOnlyDecodesTheNewestAudio() {
+        var requests: [(Int, (SpeechOutput) -> Void)] = []
+        let pipeline = DictationPipeline { samples, _, _, done in requests.append((samples.count, done)) }
+        pipeline.begin()
+        let packet = Array(repeating: Float(0.1), count: 6_400)
+        for _ in 0..<5 { pipeline.append(packet) }
+        XCTAssertEqual(requests.map { $0.0 }, [6_400])
+        requests[0].1(.text("先"))
+        XCTAssertEqual(requests.map { $0.0 }, [6_400, 32_000])
+        pipeline.finish()
+        requests[1].1(.text("先说完整句话"))
+        XCTAssertEqual(requests.count, 2)
+    }
+
     func testPreviewAgreementDoesNotFreezeWrongWordsOrDropTheLastFrame() {
         var callbacks: [(SpeechOutput) -> Void] = []
         let pipeline = DictationPipeline { _, _, _, done in callbacks.append(done) }
@@ -698,6 +748,21 @@ final class DictationPipelineTests: XCTestCase {
         XCTAssertGreaterThan(meter.levels.last!, quiet)
         _ = meter.append(Array(repeating: 0, count: 9 * 960))
         XCTAssertEqual(meter.levels, Array(repeating: 0, count: 9))
+    }
+
+    func testNewestWaveformDotInterpolatesThroughIrregularAudioPackets() {
+        var meter = DictationLevelMeter()
+        XCTAssertTrue(meter.append(Array(repeating: 1, count: 960), at: 10))
+        func newest(_ time: TimeInterval) -> Float { meter.level(forDot: 4, of: 5, at: time) }
+        XCTAssertEqual(newest(10), 0)
+        XCTAssertEqual(newest(10.03), 0.5, accuracy: 0.001)
+        XCTAssertEqual(meter.level(forDot: 0, of: 5, at: 10.03), 0)
+        XCTAssertFalse(meter.append([0], at: 10.03))
+        XCTAssertTrue(meter.append(Array(repeating: 0, count: 1_919), at: 10.03))
+        XCTAssertEqual(newest(10.03), 0.5, accuracy: 0.001)
+        XCTAssertEqual(newest(10.06), 0.25, accuracy: 0.001)
+        XCTAssertEqual(newest(11), 0)
+        XCTAssertGreaterThan(meter.level(forDot: 3, of: 5, at: 11), 0)
     }
 
     func testVocabularyAcceptsNamesWithSpacesAndRejectsAnUnusablePrompt() {

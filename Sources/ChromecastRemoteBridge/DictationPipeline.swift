@@ -176,25 +176,43 @@ struct DictationVocabulary {
 }
 
 struct DictationLevelMeter {
-    private var energy: Float = 0
+    private static let window = 960
+    private var sumOfSquares: Float = 0
     private var frames = 0
     private(set) var levels = Array(repeating: Float.zero, count: 9)
+    private var previous = Array(repeating: Float.zero, count: 9)
+    private(set) var transitionStart: TimeInterval = 0
+    var targetEnergy: CGFloat { CGFloat(min(1, levels.reduce(0, +) * 1.6 / Float(levels.count))) }
 
-    mutating func append(_ samples: [Float]) -> Bool {
-        var updated = false
+    mutating func append(_ samples: [Float], at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let updated = samples.count >= Self.window - frames
+        if updated {
+            let mix = blend(at: time)
+            for i in previous.indices { previous[i] += (levels[i] - previous[i]) * mix }
+            transitionStart = time
+        }
         for sample in samples {
-            energy += sample * sample
+            sumOfSquares += sample * sample
             frames += 1
-            if frames == 960 {
-                let db = 10 * log10(max(energy / 960, 1e-9))
+            if frames == Self.window {
+                let db = 10 * log10(max(sumOfSquares / Float(Self.window), 1e-9))
                 levels.removeFirst()
                 levels.append(max(0, min(1, (db + 64) / 54)))
-                energy = 0
+                sumOfSquares = 0
                 frames = 0
-                updated = true
             }
         }
         return updated
+    }
+
+    private func blend(at time: TimeInterval) -> Float {
+        let x = Float(min(1, max(0, (time - transitionStart) * 16_000 / Double(Self.window))))
+        return x * x * (3 - 2 * x)
+    }
+
+    func level(forDot dot: Int, of count: Int, at time: TimeInterval) -> Float {
+        let index = count > 1 ? dot * (levels.count - 1) / (count - 1) : levels.count - 1
+        return previous[index] + (levels[index] - previous[index]) * blend(at: time)
     }
 }
 
@@ -203,7 +221,7 @@ final class DictationPipeline {
     typealias Decode = ([Float], [String], Progress?, @escaping (SpeechOutput) -> Void) -> Void
     private final class Turn {
         struct Segment {
-            var nextPreview = 9_600
+            var nextPreview = 6_400
             var preview: (range: Range<Int>, text: String)?
             var previewPrefix = (end: 0, text: "")
             var previewAttemptEnd = 0
@@ -250,6 +268,8 @@ final class DictationPipeline {
                 if seg.quietFrames >= 12 { quiet = min(quiet, max(seg.quietEnergy * 6, Float(frame) / (32_768 * 32_768))) }
                 seg.scanned = end
                 if energy > quiet {
+                    // 首次预览从起音算起，避免把按键后的静音当成半个字送去识别。
+                    if part == 0, seg.lastSpeechEnd == 0, !closing { seg.nextPreview = end - frame + 4_800 }
                     recentPeak = max(energy, recentPeak * 0.99); seg.lastSpeechEnd = end; seg.quietFrames = 0
                 } else {
                     seg.quietEnergy = seg.quietFrames == 0 ? energy : 0.9 * seg.quietEnergy + 0.1 * energy
@@ -404,7 +424,7 @@ final class DictationPipeline {
 
     private static func previewPause(in samples: [Float], after start: Int, lastPreviewEnd: Int) -> Int? {
         let rate = 16_000, frame = 320
-        guard samples.count - start >= 4 * rate else { return nil }
+        guard samples.count - start >= 2 * rate else { return nil }
         let scan = samples.count - 2 * rate
         let energies = stride(from: scan, through: samples.count - frame, by: frame).map { i in
             samples[i ..< i + frame].reduce(Float.zero) { $0 + $1 * $1 }
@@ -412,7 +432,7 @@ final class DictationPipeline {
         // 只有连续 160 毫秒都比附近语音安静，才在这里切开预览，避免截断轻声的字。
         guard let peak = energies.max(), peak > 0 else { return nil }
         let quiet = min(peak * 0.01, Float(frame) * 0.02 * 0.02)
-        let earliest = max(start + 3 * rate, lastPreviewEnd + 1, samples.count - rate)
+        let earliest = max(start + rate, lastPreviewEnd + 1, samples.count - rate)
         var run = 0
         for i in energies.indices.reversed() {
             run = energies[i] <= quiet ? run + 1 : 0
@@ -536,12 +556,13 @@ final class DictationPipeline {
             if !full, turn.seg.quietFrames >= 12, turn.seg.lastSpeechEnd <= turn.seg.previewAttemptEnd { return }
             if !turn.closing, end < count, turn.seg.previewAttemptEnd == end { return }
             let prefix = full ? (end: 0, text: "") : turn.seg.previewPrefix
-            let pause = full ? nil : Self.previewPause(in: turn.samples, after: prefix.end, lastPreviewEnd: turn.seg.preview?.range.upperBound ?? 0)
+            let pause = full ? nil : Self.previewPause(in: turn.samples, after: prefix.end, lastPreviewEnd: turn.seg.previewAttemptEnd)
             let range = prefix.end ..< (pause ?? end)
             turn.seg.previewAttemptEnd = range.upperBound
             // 长句降低重算频率，让已松键的录音优先完成。
-            let interval = min(48_000, max(17_600, count / 2))
-            turn.seg.nextPreview = turn.closing ? Int.max : (pause.map { $0 + 17_600 } ?? (count + interval))
+            // 停顿前已显示的文字不应拉长下一句的等待；推理繁忙时只追最新一帧。
+            let interval = min(9_600, max(5_120, range.count / 10))
+            turn.seg.nextPreview = turn.closing ? .max : max(count + 1, range.upperBound + interval)
             busy = true
             let progress = Progress(parent: nil, userInfo: nil)
             runningPreview = (turn, range, progress)

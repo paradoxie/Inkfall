@@ -15,8 +15,10 @@ final class WebEditorTests: XCTestCase {
         try """
         <!doctype html><meta charset="utf-8">
         <style>.hint::before { content: attr(data-hint); float: left; height: 0; pointer-events: none }</style>
+        <div id="history" style="max-height:100px;overflow:auto"></div>
         <div id="bridge-editor" contenteditable="true" role="textbox"><p class="hint" data-hint="这是测试提示"><br></p></div>
         <script>
+        document.getElementById("history").innerHTML = "<p>历史消息</p>".repeat(500);
         const field = document.getElementById("bridge-editor");
         function caret() {
             field.focus();
@@ -36,7 +38,7 @@ final class WebEditorTests: XCTestCase {
         child.arguments = ["--user-data-dir=" + root.path, "--no-startup-window", "--remote-debugging-port=0",
                            "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
                            "--disable-sync", "--disable-extensions", "--disable-background-networking", "--disable-component-update",
-                           "--use-mock-keychain", "--password-store=basic", "--force-renderer-accessibility=complete"]
+                           "--use-mock-keychain", "--password-store=basic"]
         child.standardError = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
         try child.run()
@@ -96,6 +98,7 @@ final class WebEditorTests: XCTestCase {
             }
             return nil
         }
+        _ = DictationTarget.Destination.capture(frontmostPID: { child.processIdentifier })
         var found: AXUIElement?
         while found == nil, child.isRunning, .now < deadline {
             try checkBackground()
@@ -114,6 +117,9 @@ final class WebEditorTests: XCTestCase {
         }
         let phrase = "测试一下语音输入"
         try await waitForValue("这是测试提示\n")
+        let window = try XCTUnwrap(attr(field, kAXWindowAttribute))
+        guard CFGetTypeID(window) == AXUIElementGetTypeID() else { return XCTFail("编辑器缺少所属窗口") }
+        XCTAssertEqual(DictationTarget.focusedDescendant(in: window as! AXUIElement), field)
         XCTAssertNil(attr(field, kAXPlaceholderValueAttribute))
         let before = try XCTUnwrap(DictationTarget.position(in: field, checkPlaceholder: true))
         XCTAssertTrue(before.emptyParagraph)
@@ -206,7 +212,7 @@ final class WebEditorTests: XCTestCase {
         configuration.arguments = ["--user-data-dir=" + root.appendingPathComponent("profile").path, "--app=" + page.absoluteString,
                                    "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
                                    "--disable-background-networking", "--disable-component-update", "--use-mock-keychain",
-                                   "--password-store=basic", "--force-renderer-accessibility=complete", "--window-position=-10000,-10000", "--window-size=400,200"]
+                                   "--password-store=basic", "--window-position=-10000,-10000", "--window-size=400,200"]
         let app = try await NSWorkspace.shared.openApplication(at: chrome, configuration: configuration)
         try XCTSkipIf(prior.contains(app.processIdentifier), "浏览器未提供独立实例")
         addTeardownBlock { @MainActor in

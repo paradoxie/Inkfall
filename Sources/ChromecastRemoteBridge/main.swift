@@ -4,6 +4,7 @@ import AVFoundation
 import Carbon
 import CoreBluetooth
 import CoreGraphics
+import CoreText
 import Foundation
 import IOKit.hid
 import Speech
@@ -24,10 +25,10 @@ private final class MainScheduler {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
-    func repeating(_ interval: TimeInterval, delay: TimeInterval? = nil, _ action: @escaping () -> Void) {
+    func repeating(_ interval: TimeInterval, _ action: @escaping () -> Void) {
         cancel()
         let source = DispatchSource.makeTimerSource(queue: .main)
-        source.schedule(deadline: .now() + (delay ?? interval), repeating: interval)
+        source.schedule(deadline: .now() + interval, repeating: interval)
         source.setEventHandler(handler: action)
         timer = source
         source.resume()
@@ -46,7 +47,6 @@ private final class MainScheduler {
 enum AppPaths {
     static let dataDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/share/chromecast-remote-mac", isDirectory: true)
-    static var keymapURL: URL { dataDir.appendingPathComponent("keymap.json") }
     static var logURL: URL { dataDir.appendingPathComponent("bridge.log") }
     static var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -119,274 +119,6 @@ final class BridgeLogger {
     }
 }
 
-// MARK: - Keymap Configuration & Presets
-
-struct KeyMapping: Codable, Equatable {
-    var label: String
-    let type: String // "key" | "media" | "mode_toggle" | "none"
-    let keyCode: UInt16?
-    let modifiers: [String]?
-    let mediaKey: String?
-    let repeatable: Bool?
-
-    var shortcutTitle: String? {
-        switch type.lowercased() {
-        case "double_modifier": return modifiers?.first.map(KeymapStore.formatDoubleModifier)
-        case "key": return keyCode.map { KeymapStore.formatShortcut(keyCode: $0, modifiers: modifiers ?? []) }
-        default: return nil
-        }
-    }
-}
-
-struct ActionPreset: Identifiable {
-    let id: Int
-    let mapping: KeyMapping
-    var title: String { mapping.label }
-
-    init(_ id: Int, _ title: String, _ type: String, key: UInt16? = nil, modifiers: [String]? = nil,
-         media: String? = nil, repeats: Bool = false) {
-        self.id = id
-        mapping = KeyMapping(label: title, type: type, keyCode: key, modifiers: modifiers ?? (type == "key" ? [] : nil),
-                             mediaKey: media, repeatable: repeats)
-    }
-
-    func matches(_ other: KeyMapping) -> Bool {
-        guard other.type.lowercased() == mapping.type else { return false }
-        switch mapping.type {
-        case "key", "double_modifier":
-            let normalized = { (names: [String]?) in Set((names ?? []).map { $0.lowercased() }) }
-            return (mapping.type != "key" || other.keyCode == mapping.keyCode)
-                && normalized(other.modifiers) == normalized(mapping.modifiers)
-        case "media": return other.mediaKey?.lowercased() == mapping.mediaKey
-        case "mode_toggle", "remote_dictation", "none": return true
-        default: return false
-        }
-    }
-
-    func makeMapping(label: String) -> KeyMapping {
-        var result = mapping
-        result.label = label
-        return result
-    }
-}
-
-struct RemoteKeySection: Identifiable {
-    typealias Key = (code: String, title: String, symbol: String, preset: Int, label: String)
-    let id: String
-    let title: String
-    let keys: [Key]
-}
-
-enum KeymapStore {
-    static let sections = [
-        RemoteKeySection(id: "nav", title: "方向与导航", keys: [
-            ("0x0042", "上方向键", "arrow.up", 0, "上方向键"),
-            ("0x0043", "下方向键", "arrow.down", 1, "下方向键"),
-            ("0x0044", "左方向键", "arrow.left", 2, "左方向键"),
-            ("0x0045", "右方向键", "arrow.right", 3, "右方向键"),
-            ("0x0041", "确认键 (OK)", "checkmark.circle", 4, "确认 OK"),
-            ("0x0224", "返回键", "arrow.uturn.backward", 5, "返回 Back"),
-            ("0x0223", "主页键", "house", 6, "主页 Home")
-        ]),
-        RemoteKeySection(id: "media", title: "音量与媒体", keys: [
-            ("0x00E9", "音量加", "speaker.wave.3", 7, "音量 +"),
-            ("0x00EA", "音量减", "speaker.wave.1", 8, "音量 -"),
-            ("0x00E2", "静音键", "speaker.slash", 9, "静音"),
-            ("0x0077", "YouTube 键", "play.rectangle", 10, "YouTube (播放/暂停)"),
-            ("0x0078", "Netflix 键", "forward.end", 11, "Netflix (下一曲)")
-        ]),
-        RemoteKeySection(id: "system", title: "系统与语音", keys: [
-            ("0x0189", "信号源键", "computermouse", 17, "信号源 Input 键"),
-            ("0x019E", "电源键", "power", 15, "开关机键"),
-            ("voice", "语音控制键", "mic.fill", 23, "语音键 (遥控器听写)")
-        ])
-    ]
-    private static let keys = sections.flatMap(\.keys)
-    static func keyLabel(for code: String) -> String { keys.first { $0.code == code }?.title ?? code }
-
-    static let presets: [ActionPreset] = [
-        .init(0, "上方向键", "key", key: 126, repeats: true),
-        .init(1, "下方向键", "key", key: 125, repeats: true),
-        .init(2, "左方向键", "key", key: 123, repeats: true),
-        .init(3, "右方向键", "key", key: 124, repeats: true),
-        .init(4, "回车确认 (Return)", "key", key: 36),
-        .init(5, "返回 / 退出 (Esc)", "key", key: 53),
-        .init(6, "空格键 (Space)", "key", key: 49),
-        .init(7, "调高系统音量", "media", media: "volume_up", repeats: true),
-        .init(8, "调低系统音量", "media", media: "volume_down", repeats: true),
-        .init(9, "系统静音", "media", media: "mute"),
-        .init(10, "播放 / 暂停", "media", media: "play_pause"),
-        .init(11, "下一曲", "media", media: "next"),
-        .init(12, "上一曲", "media", media: "previous"),
-        .init(13, "聚焦搜索 (⌘ Space)", "key", key: 49, modifiers: ["command"]),
-        .init(14, "调度中心 (⌃ ↑)", "key", key: 126, modifiers: ["control"]),
-        .init(15, "锁定屏幕 (⌃ ⌘ Q)", "key", key: 12, modifiers: ["control", "command"]),
-        .init(18, "双击 ⌥ Option（输入法语音）", "double_modifier", modifiers: ["option"]),
-        .init(19, "双击 ⌘ Command", "double_modifier", modifiers: ["command"]),
-        .init(20, "双击 ⌃ Control", "double_modifier", modifiers: ["control"]),
-        .init(21, "双击 ⇧ Shift", "double_modifier", modifiers: ["shift"]),
-        .init(22, "双击 fn", "double_modifier", modifiers: ["function"]),
-        .init(23, "遥控器麦克风语音输入", "remote_dictation"),
-        .init(17, "切换飞鼠模式", "mode_toggle", media: "mouse_mode"),
-        .init(16, "不响应此按键", "none")
-    ]
-
-    static let defaultMappings: [String: KeyMapping] = {
-        let byID = Dictionary(uniqueKeysWithValues: presets.map { ($0.id, $0) })
-        return Dictionary(uniqueKeysWithValues: keys.map { ($0.code, byID[$0.preset]!.makeMapping(label: $0.label)) })
-    }()
-
-    private(set) static var loadWarning: String?
-
-    static func loadOrCreate() -> [String: KeyMapping] {
-        loadWarning = nil
-        try? FileManager.default.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
-        let url = AppPaths.keymapURL
-        if FileManager.default.fileExists(atPath: url.path) {
-            do {
-                let data = try Data(contentsOf: url)
-                let decoded = try parse(data)
-                let saved = decoded.mappings
-                if !decoded.issues.isEmpty {
-                    let warning = "按键配置需检查 " + decoded.issues.joined(separator: "、")
-                    loadWarning = warning
-                    BridgeLogger.shared.log(warning)
-                }
-                var normalized = defaultMappings.merging(saved) { _, custom in custom }
-
-                // 若 0x0189 仍为旧默认「上一曲」，自动升级为「切换鼠标模式（飞鼠）」
-                if let inputMapping = normalized["0x0189"],
-                   inputMapping.type == "media",
-                   inputMapping.mediaKey == "previous",
-                   inputMapping.label.contains("信号源 Input") {
-                    normalized["0x0189"] = defaultMappings["0x0189"]
-                }
-
-                if decoded.issues.isEmpty, normalized != saved {
-                    do { try save(normalized) }
-                    catch { loadWarning = "按键配置已载入，升级未保存 · " + error.localizedDescription }
-                }
-                return normalized
-            } catch {
-                let warning = "读取按键配置失败 · " + error.localizedDescription
-                loadWarning = warning
-                BridgeLogger.shared.log(warning)
-                return defaultMappings
-            }
-        }
-
-        do {
-            try save(defaultMappings)
-            BridgeLogger.shared.log("已生成默认 keymap.json: \(url.path)")
-        } catch { loadWarning = "默认按键配置未保存 · " + error.localizedDescription }
-        return defaultMappings
-    }
-
-    private static func writeJSON(_ data: Data, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-    }
-
-    static func save(_ mappings: [String: KeyMapping], at url: URL = AppPaths.keymapURL) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try writeJSON(encoder.encode(mappings), to: url)
-    }
-
-    static func saveMapping(_ mapping: KeyMapping, for code: String, at url: URL = AppPaths.keymapURL) throws {
-        var raw = try dictionary(FileManager.default.fileExists(atPath: url.path) ? Data(contentsOf: url) : JSONEncoder().encode(defaultMappings))
-        let key = canonical(code)
-        for alias in Array(raw.keys) where canonical(alias) == key { raw.removeValue(forKey: alias) }
-        raw[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(mapping))
-        try writeJSON(JSONSerialization.data(withJSONObject: raw, options: [.prettyPrinted, .sortedKeys]), to: url)
-    }
-
-    private static func dictionary(_ data: Data) throws -> [String: Any] {
-        guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CocoaError(.coderReadCorrupt) }
-        return raw
-    }
-
-    private static func canonical(_ raw: String) -> String {
-        if raw.lowercased().hasPrefix("0x"), let value = UInt16(raw.dropFirst(2), radix: 16) { return String(format: "0x%04X", value) }
-        return raw.lowercased()
-    }
-
-    static func parse(_ data: Data) throws -> (mappings: [String: KeyMapping], issues: [String]) {
-        let raw = try dictionary(data)
-        var result: [String: KeyMapping] = [:], issues = Set<String>()
-        for spelling in raw.keys.sorted() {
-            let key = canonical(spelling)
-            guard let entry = raw[spelling] as? [String: Any],
-                  let encoded = try? JSONSerialization.data(withJSONObject: entry),
-                  let mapping = try? JSONDecoder().decode(KeyMapping.self, from: encoded) else {
-                issues.insert(key)
-                continue
-            }
-            if result[key] != nil {
-                issues.insert(key)
-                if spelling != key { continue }
-            }
-            result[key] = mapping
-        }
-        return (result, issues.sorted())
-    }
-
-    fileprivate typealias Modifier = (name: String, alias: String?, symbol: String, flag: NSEvent.ModifierFlags,
-                                      keyCode: UInt16, deviceBits: UInt64)
-    private static let modifiers: [Modifier] = [
-        ("function", "fn", "fn", .function, 63, 0), ("control", "ctrl", "⌃", .control, 59, 0x01),
-        ("option", "alt", "⌥", .option, 58, 0x20), ("shift", nil, "⇧", .shift, 56, 0x02),
-        ("command", "cmd", "⌘", .command, 55, 0x08)
-    ]
-
-    fileprivate static func modifier(named input: String) -> Modifier? {
-        let name = input.lowercased()
-        return modifiers.first { $0.name == name || $0.alias == name }
-    }
-
-    fileprivate static func chordFlags(_ names: [String]) -> NSEvent.ModifierFlags {
-        names.compactMap(modifier(named:)).reduce(into: NSEvent.ModifierFlags()) { $0.insert($1.flag) }.subtracting(.function)
-    }
-
-    static func formatShortcut(keyCode: UInt16, modifiers names: [String]) -> String {
-        let present = Set(names.compactMap { modifier(named: $0)?.name })
-        let symbols = modifiers.filter { present.contains($0.name) }.map(\.symbol)
-        return (symbols + [keyName(for: keyCode)]).joined(separator: " ")
-    }
-
-    static func formatDoubleModifier(_ name: String) -> String {
-        guard let mod = modifier(named: name) else { return "双击 \(name)" }
-        return mod.flag == .function ? "双击 fn" : "双击 \(mod.symbol) \(mod.name.capitalized)"
-    }
-
-    static func singleModifierName(from flags: NSEvent.ModifierFlags) -> String? {
-        let relevant = flags.intersection([.command, .option, .control, .shift, .function])
-        return modifiers.first { $0.flag == relevant }?.name
-    }
-
-    static func modifierNames(from flags: NSEvent.ModifierFlags) -> [String] {
-        modifiers.filter { $0.flag != .function && flags.contains($0.flag) }.map(\.name)
-    }
-
-    static func keyName(for keyCode: UInt16) -> String {
-        let map: [UInt16: String] = [
-            0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X",
-            8: "C", 9: "V", 11: "B", 12: "Q", 13: "W", 14: "E", 15: "R",
-            16: "Y", 17: "T", 18: "1", 19: "2", 20: "3", 21: "4", 22: "6",
-            23: "5", 24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0",
-            30: "]", 31: "O", 32: "U", 33: "[", 34: "I", 35: "P", 36: "Return",
-            37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\", 43: ",",
-            44: "/", 45: "N", 46: "M", 47: ".", 48: "Tab", 49: "Space",
-            50: "`", 51: "Delete", 53: "Esc",
-            96: "F5", 97: "F6", 98: "F7", 99: "F3", 100: "F8", 101: "F9",
-            103: "F11", 109: "F10", 111: "F12", 115: "Home", 116: "PageUp",
-            117: "FwdDel", 118: "F4", 119: "End", 120: "F2", 121: "PageDown",
-            122: "F1", 123: "←", 124: "→", 125: "↓", 126: "↑"
-        ]
-        return map[keyCode] ?? "Key(\(keyCode))"
-    }
-}
-
 // MARK: - System Event Poster
 
 enum DictationDelivery: Equatable {
@@ -405,43 +137,12 @@ enum DictationDelivery: Equatable {
 }
 
 enum SystemEventPoster {
-    @MainActor private static var doubleModifierQueue: [@MainActor () async -> Void] = []
-    private static let mediaKeyCodes: [String: Int32] = [
-        "volume_up": 0,    // NX_KEYTYPE_SOUND_UP
-        "volume_down": 1,  // NX_KEYTYPE_SOUND_DOWN
-        "mute": 7,         // NX_KEYTYPE_MUTE
-        "play_pause": 16,  // NX_KEYTYPE_PLAY
-        "next": 17,        // NX_KEYTYPE_NEXT
-        "previous": 18     // NX_KEYTYPE_PREVIOUS
-    ]
-
     static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
         if prompt {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         }
         return AXIsProcessTrusted() && CGPreflightPostEventAccess()
-    }
-
-    @discardableResult static func perform(_ mapping: KeyMapping, isRepeat: Bool = false) -> Bool {
-        switch mapping.type.lowercased() {
-        case "key":
-            guard let keyCode = mapping.keyCode else { return false }
-            postKey(keyCode: keyCode, modifierNames: mapping.modifiers ?? [])
-        case "double_modifier":
-            guard let modName = mapping.modifiers?.first, KeymapStore.modifier(named: modName) != nil else { return false }
-            DispatchQueue.main.async { postDoubleModifier(modName, isRepeat: isRepeat) }
-        case "media":
-            guard let mediaName = mapping.mediaKey?.lowercased(),
-                  let keyType = mediaKeyCodes[mediaName] else { return false }
-            postMediaKey(keyType)
-        default: return false
-        }
-        return true
-    }
-
-    static func postMuteTest() {
-        postMediaKey(7)
     }
 
     @MainActor static func pasteText(_ text: String, to destination: DictationTarget.Destination? = nil,
@@ -452,6 +153,7 @@ enum SystemEventPoster {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isCurrent(), !Task.isCancelled,
               isAccessibilityTrusted(), !IsSecureEventInputEnabled() else { return .unconfirmed }
 
+        let destination = await destination?.resolvingFocus(while: isCurrent)
         guard let target = insertion?.target ?? destination?.target else { return .unconfirmed }
         if insertion == nil, destination?.isCurrent(after: previous) != true {
             return target.allowsExplicitTyping ? .needsCaret : .unconfirmed
@@ -493,13 +195,24 @@ enum SystemEventPoster {
               let selection = DictationTarget.position(in: field),
               selection.location == before.location, selection.length == before.length, selection.count == before.count else { return .unconfirmed }
 
-        let prior = DictationTarget.Context(field, before)
+        var batchBefore = before, batchContext = DictationTarget.Context(field, before)
+        var verifiedEnd = input.startIndex
         let valueReadback = DictationTarget.valueReadback(for: input, in: field, from: before)
+        func matchesPrefix(_ end: String.Index) -> Bool {
+            // 只有从空框开始、逐批全文一致时，才能在选区接口缺失时继续。
+            guard end > input.startIndex, valueReadback != nil, before.count == 0 || before.emptyParagraph else { return false }
+            return DictationTarget.matchesValue(String(input[..<end]), in: field, checkPlaceholder: before.emptyParagraph)
+        }
+        func unchangedSinceBatch() -> Bool {
+            guard let live = DictationTarget.position(in: field) else { return matchesPrefix(verifiedEnd) }
+            return live.location == batchBefore.location && live.length == batchBefore.length && live.count == batchBefore.count
+                && DictationTarget.Context(field, live) == batchContext
+        }
         func contentChanged() -> Bool {
-            guard before.count == nil else { return false }
-            guard let now = DictationTarget.position(in: field) else { return false }
-            let originalRange = DictationTarget.Position(location: before.location, length: before.length, count: now.count)
-            return DictationTarget.Context(field, originalRange).changed(from: prior)
+            guard before.count == nil || batchBefore.count == nil, let now = DictationTarget.position(in: field) else { return false }
+            // 前几批成功不能证明末批写入，光标后的原文也可能恰好与末字相同。
+            let originalRange = DictationTarget.Position(location: batchBefore.location, length: batchBefore.length, count: now.count)
+            return DictationTarget.Context(field, originalRange).changed(from: batchContext)
         }
         // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
         if atomic {
@@ -508,16 +221,13 @@ enum SystemEventPoster {
             guard status == .success || status == .cannotComplete else { return .unconfirmed }
             dispatched = true
         } else {
-            var index = input.startIndex, batchBefore = before
-            var batchContext = prior
+            var index = input.startIndex
             var replaced = insertion?.original.utf16.count
             while index != input.endIndex {
                 let batchStart = index
                 let end = unicodeBatchEnd(in: input, from: index)
                 let chunk = String(input[index..<end])
-                guard stillFocused(), let live = DictationTarget.position(in: field), live.location == batchBefore.location,
-                      live.length == batchBefore.length, live.count == batchBefore.count,
-                      DictationTarget.Context(field, live) == batchContext else { return .interrupted(remaining: String(input[index...])) }
+                guard stillFocused(), unchangedSinceBatch() else { return .interrupted(remaining: String(input[index...])) }
                 guard let events = unicodeEvents(forText: chunk == "\n" ? "\r" : chunk) else { return .unconfirmed }
                 dispatched = true
                 for event in events { event.postToPid(target.pid) }
@@ -526,18 +236,26 @@ enum SystemEventPoster {
                     let deadline = ContinuousClock.now + .milliseconds(500)
                     var progressed = false
                     repeat {
-                        guard stillFocused(), let caret = DictationTarget.position(in: field) else { break }
-                        if caret.length == 0,
+                        guard stillFocused() else { break }
+                        let caret = DictationTarget.position(in: field)
+                        if caret == nil, matchesPrefix(index) {
+                            let count = input[..<index].utf16.count
+                            batchBefore = .init(location: count, length: 0, count: count)
+                            batchContext = DictationTarget.Context(field, batchBefore)
+                        } else if caret?.length == 0,
                            DictationTarget.containsInsertedText(chunk, in: field, from: batchBefore, changedDuringInput: contentChanged(), replacedLength: replaced),
                            let receipt = target.insertion(of: chunk, from: batchBefore, in: field) {
                             batchBefore = receipt.after
                             batchContext = receipt.context
-                            replaced = nil
-                            progressed = true
-                            break
+                        } else {
+                            if let caret, caret.length != 0, caret != batchBefore { break }
+                            try? await Task.sleep(for: .milliseconds(8))
+                            continue
                         }
-                        if caret.length != 0, caret != batchBefore { break }
-                        try? await Task.sleep(for: .milliseconds(8))
+                        verifiedEnd = index
+                        replaced = nil
+                        progressed = true
+                        break
                     } while ContinuousClock.now < deadline
                     if !progressed {
                         let applied = target.hasFocus(field) && DictationTarget.containsInsertedText(
@@ -566,16 +284,18 @@ enum SystemEventPoster {
             try? await Task.sleep(for: .milliseconds(35))
         } while ContinuousClock.now < deadline
         guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
+        if verifiedEnd > input.startIndex, stillFocused(), unchangedSinceBatch() {
+            return .interrupted(remaining: String(input[verifiedEnd...]))
+        }
         return target.hasFocus(field) && DictationTarget.canReadContent(in: field) ? .unconfirmed : .dispatched
     }
 
     @MainActor static func typeAtChosenCaret(_ text: String, to destination: DictationTarget.Destination?,
+                                             onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil,
                                              while isCurrent: () -> Bool) async -> DictationDelivery {
-        guard let destination, isCurrent(), !Task.isCancelled, isAccessibilityTrusted(), destination.target.allowsExplicitTyping else { return .unconfirmed }
-        if destination.isCurrent(after: nil) {
-            let result = await pasteText(text, to: destination, while: isCurrent)
-            if result != .needsCaret { return result }
-        }
+        guard let destination else { return .unconfirmed }
+        let result = await pasteText(text, to: destination, onConfirmed: onConfirmed, while: isCurrent)
+        if result != .needsCaret { return result }
         guard destination.canTypeWithoutReadback, text.allSatisfy({ $0.utf16.count <= unicodeEventLimit }),
               text.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control && !CharacterSet.newlines.contains($0) }) else { return .unconfirmed }
         let activity = destination.target.activity()
@@ -623,129 +343,6 @@ enum SystemEventPoster {
         }
         return [down, up]
     }
-
-    private static func postKey(keyCode: UInt16, modifierNames: [String]) {
-        let flags = CGEventFlags(rawValue: UInt64(KeymapStore.chordFlags(modifierNames).rawValue))
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else { return }
-        for event in [down, up] {
-            event.flags = flags
-            event.post(tap: .cghidEventTap)
-        }
-    }
-
-    @MainActor static func postDoubleModifier(_ modifierName: String, isRepeat: Bool = false,
-                                              post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
-        guard !isRepeat || doubleModifierQueue.isEmpty, let spec = KeymapStore.modifier(named: modifierName) else { return }
-        let source = CGEventSource(stateID: .hidSystemState)
-        func makeEvent(_ down: Bool) -> CGEvent? {
-            guard let event = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: down) else { return nil }
-            event.type = .flagsChanged
-            event.flags = CGEventFlags(rawValue: down ? UInt64(spec.flag.rawValue) | spec.deviceBits | 0x100 : 0x100)
-            return event
-        }
-        doubleModifierQueue.append {
-            for tap in 0..<2 {
-                guard let down = makeEvent(true), let up = makeEvent(false) else { return }
-                post(down)
-                try? await Task.sleep(for: .milliseconds(30))
-                up.timestamp = DispatchTime.now().uptimeNanoseconds
-                post(up)
-                if tap == 0 { try? await Task.sleep(for: .milliseconds(110)) }
-            }
-        }
-        guard doubleModifierQueue.count == 1 else { return }
-        Task { @MainActor in
-            while let next = doubleModifierQueue.first {
-                await next()
-                doubleModifierQueue.removeFirst()
-            }
-        }
-    }
-
-    private static func postMediaKey(_ keyType: Int32) {
-        func makeEvent(_ flag: Int32) -> CGEvent? {
-            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-                               context: nil, subtype: 8, data1: Int((keyType << 16) | (flag << 8)), data2: -1)?.cgEvent
-        }
-        guard let down = makeEvent(0xA), let up = makeEvent(0xB) else { return }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-    }
-}
-
-// MARK: - Mouse Mode Controller (60fps Smooth Cursor & Clicks)
-
-final class MouseModeController {
-    private let scheduler = MainScheduler()
-    private var direction = CGPoint.zero
-    private var moveStartedAt = Date()
-    private var virtualPosition: CGPoint?
-
-    typealias Action = (label: String, perform: () -> Void)
-
-    func action(for usage: UInt16) -> Action? {
-        switch usage {
-        case 0x0042: return ("光标上移", { self.startMoving(dx: 0, dy: -1) })
-        case 0x0043: return ("光标下移", { self.startMoving(dx: 0, dy: 1) })
-        case 0x0044: return ("光标左移", { self.startMoving(dx: -1, dy: 0) })
-        case 0x0045: return ("光标右移", { self.startMoving(dx: 1, dy: 0) })
-        case 0x0041: return ("鼠标左键点击", { self.postClick(.left, .leftMouseDown, .leftMouseUp) })
-        case 0x0224: return ("鼠标右键点击", { self.postClick(.right, .rightMouseDown, .rightMouseUp) })
-        default: return nil
-        }
-    }
-
-    func startMoving(dx: CGFloat, dy: CGFloat) {
-        stopMoving()
-        direction = CGPoint(x: dx, y: dy)
-        virtualPosition = CGEvent(source: nil)?.location ?? CGPoint(x: 400, y: 400)
-        // 短按立即微移 16pt，方便精确点按图标/按钮
-        moveCursor(deltaX: dx * 16, deltaY: dy * 16)
-        moveStartedAt = Date(timeIntervalSinceNow: 0.15)
-        scheduler.repeating(1.0 / 60.0, delay: 0.15) { [weak self] in
-            guard let self else { return }
-            let progress = min(max(Date().timeIntervalSince(self.moveStartedAt), 0), 0.5) / 0.5
-            let speed = 6 + 14 * CGFloat(progress)
-            self.moveCursor(deltaX: self.direction.x * speed, deltaY: self.direction.y * speed)
-        }
-    }
-
-    func stopMoving() {
-        scheduler.cancel()
-        direction = .zero
-    }
-
-    private func moveCursor(deltaX: CGFloat, deltaY: CGFloat) {
-        let base = virtualPosition ?? CGEvent(source: nil)?.location ?? CGPoint(x: 400, y: 400)
-        let target = clampedToActiveDisplays(CGPoint(x: base.x + deltaX, y: base.y + deltaY), current: base)
-        virtualPosition = target
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) else { return }
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64((target.x - base.x).rounded()))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64((target.y - base.y).rounded()))
-        event.post(tap: .cghidEventTap)
-    }
-
-    private func postClick(_ button: CGMouseButton, _ downType: CGEventType, _ upType: CGEventType) {
-        let current = CGEvent(source: nil)?.location ?? virtualPosition ?? CGPoint(x: 400, y: 400)
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: current, mouseButton: button),
-              let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: current, mouseButton: button) else { return }
-        for event in [down, up] {
-            event.setIntegerValueField(.mouseEventClickState, value: 1)
-            event.post(tap: .cghidEventTap)
-        }
-    }
-
-    private func clampedToActiveDisplays(_ candidate: CGPoint, current: CGPoint) -> CGPoint {
-        var count: UInt32 = 0
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success, count > 0 else { return candidate }
-        let rects = ids.prefix(Int(count)).map(CGDisplayBounds)
-        if rects.contains(where: { $0.contains(candidate) }) { return candidate }
-        let b = rects.first(where: { $0.contains(current) }) ?? rects[0]
-        return CGPoint(x: min(max(candidate.x, b.minX), max(b.minX, b.maxX - 1)),
-                       y: min(max(candidate.y, b.minY), max(b.minY, b.maxY - 1)))
-    }
 }
 
 // MARK: - Voice Recognition & HUD Floating Overlay
@@ -781,20 +378,58 @@ enum RemoteVoiceOverlayState: Equatable {
         default: "mic.fill"
         }
     }
+
+    var motionPhase: CGFloat {
+        switch self {
+        case .preparing: 0
+        case .recording: 1
+        case .finalizing: 2
+        default: 3
+        }
+    }
 }
 
-final class RemoteVoiceOverlayModel: ObservableObject {
-    @Published var state: RemoteVoiceOverlayState = .hidden
-    @Published var transcript = ""
-    @Published var stablePrefix = ""
-    @Published var levels = DictationLevelMeter().levels
-    @Published var canRetry = false
+@Observable final class RemoteVoiceOverlayModel {
+    var state: RemoteVoiceOverlayState = .hidden
+    private(set) var arrivingText = NSRange()
+    var transcript = "" {
+        didSet {
+            guard transcript != oldValue else { return }
+            // 识别器可能只改正句中一个字，前后未变的内容都应保持静止。
+            var before = oldValue[...], after = transcript[...]
+            while let c = before.first, c == after.first { before.removeFirst(); after.removeFirst() }
+            while let c = before.last, c == after.last { before.removeLast(); after.removeLast() }
+            arrivingText = NSRange(after.startIndex..<after.endIndex, in: transcript)
+        }
+    }
+    var stablePrefix = ""
+    // 波形按显示帧读取音量，音频包不必触发文字、按钮和玻璃布局刷新。
+    @ObservationIgnored var meter = DictationLevelMeter()
+    var glassEnergy: CGFloat = 0
+    var canRetry = false
+    var handsFree = false
+    var showProgress = false
     var showsPreview: Bool {
         switch state {
         case .recording, .finalizing, .writing: !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         default: false
         }
     }
+    // 从句首断行，新增一个字不应改变前两行的起点。
+    static func previewLines(_ text: String) -> ArraySlice<NSRange> {
+        let attributed = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 14)])
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        var lines: [NSRange] = []
+        var start = 0
+        while start < attributed.length {
+            let length = CTTypesetterSuggestLineBreak(typesetter, start, 296)
+            guard length > 0 else { break }
+            lines.append(NSRange(location: start, length: length))
+            start += length
+        }
+        return lines.suffix(3)
+    }
+
     var onFinishAndPaste: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCopy: ((Int) -> Void)?
@@ -813,8 +448,11 @@ final class RemoteVoiceOverlayController {
     private let modelStore: @MainActor (QwenModel) -> QwenModelStore
     private let visibleFrame: () -> NSRect?
     private let hideScheduler = MainScheduler()
+    private let progressScheduler = MainScheduler()
+    private var avoidedRect: NSRect?
+    private var pendingRecovery = Set<Int>()
     private var panel: RemoteVoiceFloatingPanel?
-    private var meter = DictationLevelMeter()
+    private var previewPanel: RemoteVoiceFloatingPanel?
 
     init(modelStore: @escaping @MainActor (QwenModel) -> QwenModelStore = QwenModelStore.store(for:),
          visibleFrame: @escaping () -> NSRect? = { (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame }) {
@@ -824,8 +462,15 @@ final class RemoteVoiceOverlayController {
 
     func present(_ state: RemoteVoiceOverlayState, autoHide overrideDuration: TimeInterval? = nil) {
         hideScheduler.cancel()
+        progressScheduler.cancel()
+        model.showProgress = (state == .finalizing && model.state == .recording && model.handsFree)
+            || (state == .writing && model.state == .finalizing && model.showProgress)
+        if state.progressLabel != nil && !model.showProgress {
+            progressScheduler.after(0.4) { [weak self] in self?.model.showProgress = true }
+        }
+        let expanding = state.recoveryTurn != nil && model.state.recoveryTurn == nil
         model.state = state
-        presentPanel()
+        presentPanel(expanding: expanding)
         let duration: TimeInterval? = overrideDuration ?? {
             switch state {
             case .failed: return 5
@@ -845,24 +490,43 @@ final class RemoteVoiceOverlayController {
     }
 
     func showPreparing() {
+        if let turn = model.state.recoveryTurn { pendingRecovery.insert(turn) }
+        avoidedRect = nil
+        model.handsFree = false
         model.transcript = ""; model.stablePrefix = ""; model.canRetry = false
         present(.preparing)
     }
 
+    func avoidCaret(_ rect: NSRect) {
+        guard model.state == .preparing || model.state == .recording, avoidedRect == nil else { return }
+        avoidedRect = rect
+        presentPanel(raise: false)
+    }
+
     func showRecording(transcript: String = "") {
         model.transcript = transcript; model.stablePrefix = ""
-        meter = DictationLevelMeter(); model.levels = meter.levels
+        model.meter = DictationLevelMeter(); model.glassEnergy = 0
         present(.recording)
     }
 
     func updateLevels(_ samples: [Float]) {
-        if model.state == .recording, meter.append(samples) { model.levels = meter.levels }
+        guard model.state == .recording else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if model.meter.transitionStart > 0, now - model.meter.transitionStart > 0.4 {
+            model.meter = DictationLevelMeter()
+        }
+        guard model.meter.append(samples, at: now) else { return }
+        let energy = model.meter.targetEnergy
+        if abs(energy - model.glassEnergy) >= 0.08 || (energy == 0 && model.glassEnergy != 0) {
+            model.glassEnergy = energy
+        }
     }
 
     func updateTranscript(_ text: String, stablePrefix: String) {
-        guard model.state == .recording else { return }
+        guard model.state == .recording, !text.isEmpty else { return }
+        guard text != model.transcript || stablePrefix != model.stablePrefix else { return }
         model.transcript = text; model.stablePrefix = stablePrefix
-        presentPanel()
+        presentPanel(raise: false)
     }
 
     func showFinalizing() { present(.finalizing) }
@@ -873,11 +537,40 @@ final class RemoteVoiceOverlayController {
     }
 
     func showDelivery(_ delivery: DictationDelivery, turn: Int, canRetry: Bool = false) {
+        if case .interrupted(let rest) = delivery, !rest.isEmpty, rest != model.transcript {
+            return showRecovery(turn: turn, reason: .remaining, canRetry: canRetry)
+        }
         if let reason = delivery.recoveryReason { return showRecovery(turn: turn, reason: reason, canRetry: canRetry) }
-        hideImmediately()
+        guard model.state == .writing, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return hideImmediately()
+        }
+        progressScheduler.cancel()
+        panel?.ignoresMouseEvents = true
+        withAnimation(.easeOut(duration: 0.12)) {
+            model.state = .hidden
+            model.transcript = ""; model.stablePrefix = ""
+        }
+        hideScheduler.after(0.12) { [weak self] in self?.hideImmediately() }
+    }
+
+    func deferRecovery(_ turn: Int) {
+        pendingRecovery.insert(turn)
+        if model.state == .hidden && !hideScheduler.isScheduled { showPendingRecovery() }
+    }
+
+    func keepRecoveries(_ turns: [Int]) {
+        pendingRecovery.formIntersection(turns)
+    }
+
+    private func showPendingRecovery() {
+        guard !pendingRecovery.isEmpty else { return }
+        let count = pendingRecovery.count
+        pendingRecovery.removeAll()
+        present(.notice("有 \(count) 条听写待核对，可从菜单取回"))
     }
 
     func showRecovery(turn: Int, reason: DictationRecovery.Reason, canRetry: Bool = false) {
+        pendingRecovery.remove(turn)
         model.canRetry = canRetry
         present(.recoverable(turn: turn, reason: reason))
     }
@@ -901,18 +594,24 @@ final class RemoteVoiceOverlayController {
 
     func hideImmediately() {
         hideScheduler.cancel()
+        progressScheduler.cancel()
+        avoidedRect = nil
+        model.handsFree = false
         model.state = .hidden; model.transcript = ""; model.stablePrefix = ""; model.canRetry = false
         panel?.resignKey()
         panel?.orderOut(nil)
+        previewPanel?.orderOut(nil)
+        showPendingRecovery()
     }
 
-    private func presentPanel() {
-        let panel = self.panel ?? makePanel()
+    private func presentPanel(raise: Bool = true, expanding: Bool = false) {
+        let panel = self.panel ?? makePanel(AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore)))
+        self.panel = panel
         let inset: CGFloat = 14
         let (width, height): (CGFloat, CGFloat) = {
             switch model.state {
-            case .preparing, .recording, .finalizing, .writing: return model.showsPreview ? (328, 132) : (152, 52)
-            case .recoverable: return (model.canRetry ? 290 : 232, 50)
+            case .preparing, .recording, .finalizing, .writing: return (152, 52)
+            case .recoverable: return (model.canRetry ? 294 : 250, 86)
             case .retrying: return (252, 50)
             case .notice(let text): return (min(520, max(250, CGFloat(text.count) * 14 + 52)), 50)
             case .failed: return (252, 68)
@@ -926,16 +625,62 @@ final class RemoteVoiceOverlayController {
         case .recording, .recoverable, .modelOffer, .review, .retrying: panel.ignoresMouseEvents = false
         default: panel.ignoresMouseEvents = true
         }
-        if let visible = visibleFrame() {
-            let frame = NSRect(x: (visible.midX - size.width / 2).rounded(),
-                               y: (visible.minY + 24 - inset).rounded(),
-                               width: size.width, height: size.height)
-            if panel.frame != frame { panel.setFrame(frame, display: true) }
+        let screen = avoidedRect.flatMap { caret in
+            NSScreen.screens.first { $0.frame.contains(CGPoint(x: caret.midX, y: caret.midY)) }?.visibleFrame
         }
-        panel.orderFrontRegardless()
+        if let visible = screen ?? visibleFrame() {
+            var y = visible.minY + 24 - inset
+            // 按三行预览预留空间，避免说到一半浮层跳位。
+            let footprint = NSRect(x: visible.midX - 178, y: y, width: 356, height: 164)
+            if let caret = avoidedRect, footprint.intersects(caret.insetBy(dx: -8, dy: -8)) {
+                y = max(y, min(visible.maxY - footprint.height, caret.maxY + 8))
+            }
+            let frame = NSRect(x: (visible.midX - size.width / 2).rounded(),
+                               y: y.rounded(),
+                               width: size.width, height: size.height)
+            if panel.frame != frame { panel.setFrame(frame, display: false) }
+        }
+        if (!panel.isVisible || expanding), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let layer = panel.contentView?.layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = expanding ? 0.55 : 0; fade.toValue = 1
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = expanding ? 0.93 : 0.97; scale.toValue = 1
+            let entrance = CAAnimationGroup()
+            entrance.animations = [fade, scale]; entrance.duration = 0.16
+            entrance.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(entrance, forKey: "capsuleEntrance")
+        }
+        if raise || !panel.isVisible { panel.orderFrontRegardless() }
+        guard model.showsPreview else {
+            if let previewPanel, previewPanel.isVisible { previewPanel.orderOut(nil) }
+            return
+        }
+
+        // 预览独立于可点击的胶囊，长短变化时不会挪动控件，也不会拦截编辑器的鼠标事件。
+        let preview = previewPanel ?? makePanel(AnyView(RemoteVoiceTranscriptPreview(model: model)))
+        previewPanel = preview
+        preview.ignoresMouseEvents = true
+        let previewWidth: CGFloat = 328 + 2 * inset
+        let previewFrame = NSRect(x: (panel.frame.midX - previewWidth / 2).rounded(),
+                                  y: panel.frame.maxY - 2 * inset + 4, width: previewWidth, height: 80 + 2 * inset)
+        if preview.frame != previewFrame { preview.setFrame(previewFrame, display: false) }
+        if !preview.isVisible {
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer = preview.contentView?.layer {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.62; fade.toValue = 1
+                let lift = CABasicAnimation(keyPath: "transform.translation.y")
+                lift.fromValue = layer.isGeometryFlipped ? 2 : -2; lift.toValue = 0
+                let entrance = CAAnimationGroup()
+                entrance.animations = [fade, lift]; entrance.duration = 0.16
+                entrance.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(entrance, forKey: "previewEntrance")
+            }
+            preview.orderFrontRegardless()
+        }
     }
 
-    private func makePanel() -> RemoteVoiceFloatingPanel {
+    private func makePanel(_ view: AnyView) -> RemoteVoiceFloatingPanel {
         let panel = RemoteVoiceFloatingPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isRestorable = false
@@ -948,11 +693,11 @@ final class RemoteVoiceOverlayController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.animationBehavior = .none
-        let content = NSHostingView(rootView: AnyView(RemoteVoiceOverlayView(model: model, modelStore: modelStore).padding(14)))
+        let content = NSHostingView(rootView: AnyView(view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).padding(14)))
         // 窗口由当前状态定位，旧卡片的最小尺寸会把下一条提示推到屏幕下方。
         content.sizingOptions = []
+        content.wantsLayer = true
         panel.contentView = content
-        self.panel = panel
         return panel
     }
 }
@@ -963,7 +708,7 @@ private final class RemoteVoiceFloatingPanel: NSPanel {
 }
 
 private struct RemoteVoiceOverlayView: View {
-    @ObservedObject var model: RemoteVoiceOverlayModel
+    let model: RemoteVoiceOverlayModel
     let modelStore: @MainActor (QwenModel) -> QwenModelStore
     @State private var isCapsuleHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -975,19 +720,13 @@ private struct RemoteVoiceOverlayView: View {
         }
     }
 
-    private var currentVoiceEnergy: CGFloat {
-        guard model.state == .recording, !model.levels.isEmpty else { return 0 }
-        let avg = model.levels.reduce(0, +) / Float(model.levels.count)
-        return CGFloat(min(1, max(0, avg * 1.6)))
-    }
-
     var body: some View {
         Group {
             switch model.state {
             case .hidden:
                 EmptyView()
             case .modelOffer(let message, let choice, let turn, let containsPreview):
-                RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
+                RemoteVoiceSurface(form: .preview, glassStyle: .regular, interactive: true) {
                     DictationModelOfferView(message: message, model: choice, store: modelStore(choice),
                                             containsPreview: containsPreview,
                                             download: { model.onModelDownload?(choice) },
@@ -1000,20 +739,36 @@ private struct RemoteVoiceOverlayView: View {
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 200)
                 }
             case .recoverable(let turn, let reason):
-                RemoteVoiceSurface(glassStyle: .regular) {
-                    HStack(spacing: 8) {
-                        Text(reason.rawValue)
-                        if reason == .chooseCaret {
-                            Button("在此输入") { model.onChooseCaret?(turn) }.foregroundStyle(Color.accentColor)
+                RemoteVoiceSurface(form: .preview, glassStyle: .regular, interactive: true) {
+                    VStack(spacing: 10) {
+                        Label(reason.guidance, systemImage: reason == .chooseCaret ? "text.cursor" : "exclamationmark.circle")
+                            .font(.system(size: 13, weight: .semibold))
+                        HStack(spacing: 14) {
+                            let choose = reason == .chooseCaret
+                            let copyLabel = reason.copyTitle == "复制听写" ? "复制这次听写" : reason.copyTitle
+                            Button {
+                                if choose { model.onChooseCaret?(turn) } else { model.onCopy?(turn) }
+                            } label: {
+                                Text(choose ? "在此输入" : reason.copyTitle)
+                                    .padding(.horizontal, 12).frame(height: 26)
+                                    .foregroundStyle(.white)
+                                    .background(Color(red: 0.02, green: 0.37, blue: 0.80), in: Capsule())
+                            }
+                            .accessibilityLabel(choose ? "在此输入" : copyLabel)
+                            if choose {
+                                Button(reason.copyTitle) { model.onCopy?(turn) }.accessibilityLabel(copyLabel)
+                            }
+                            if model.canRetry {
+                                Button("常用词重识别") { model.onRetry?() }.fontWeight(.medium)
+                            }
                         }
-                        Button(reason == .preview ? "复制预览" : reason == .incomplete ? "复制已识别部分" : "复制听写") { model.onCopy?(turn) }
-                            .foregroundStyle(Color.accentColor)
-                            .accessibilityLabel(reason == .incomplete ? "复制已识别部分" : "复制这次听写")
-                        if model.canRetry { retryButton }
-                    }.font(.system(size: 12, weight: .semibold)).buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold)).buttonStyle(.plain)
+                        .frame(height: 26)
+                    }
+                    .frame(width: model.canRetry ? 262 : 218)
                 }
             case .retrying:
-                RemoteVoiceSurface(glassStyle: .regular) {
+                RemoteVoiceSurface(glassStyle: .regular, shimmerActive: true, interactive: true) {
                     HStack(spacing: 9) {
                         Text("正在用常用词重识别")
                         Button("取消") { model.onKeep?() }.buttonStyle(.plain)
@@ -1027,119 +782,225 @@ private struct RemoteVoiceOverlayView: View {
                 DictationReviewView(original: original, candidate: candidate, canReplace: canReplace, note: note,
                                     keep: { model.onKeep?() }, copy: { model.onCopyCandidate?() }, replace: { model.onReplace?() })
             default:
-                VStack(spacing: 6) {
-                    if model.showsPreview { transcriptPreview }
-                    unifiedCapsule
-                }
+                unifiedCapsule
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    }
-
-    private var retryButton: some View {
-        Button("常用词重识别") { model.onRetry?() }.buttonStyle(.plain).underline()
-    }
-
-    private var transcriptPreview: some View {
-        let tail = model.transcript.suffix(66)
-        let stableCount = max(0, model.stablePrefix.count - (model.transcript.count - tail.count))
-        let stable = Text(String(tail.prefix(stableCount))).foregroundColor(.primary)
-        let tentative = Text(String(tail.dropFirst(stableCount))).foregroundColor(.secondary)
-        return RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
-            Text("\(stable)\(tentative)")
-                .font(.system(size: 13, weight: .medium))
-                .multilineTextAlignment(.leading).lineLimit(3).truncationMode(.head)
-                .accessibilityLabel(model.transcript)
-                .frame(width: 298, alignment: .leading).padding(.vertical, 2)
+        .onChange(of: model.state) { _, state in
+            if state != .recording { isCapsuleHovered = false }
         }
     }
 
     private var unifiedCapsule: some View {
         let hoveringControls = model.state == .recording && isCapsuleHovered
+        let handsFree = model.state == .recording && model.handsFree
+        let hint = handsFree ? "再按结束" : (reduceMotion || model.showProgress ? model.state.progressLabel : nil)
+        let phase = model.state.motionPhase
+        // 圆点先让出空间，避免提示和按钮在过渡帧中压住圆点。
+        let reveal: AnyTransition = reduceMotion ? .identity : .asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.10).delay(0.13)),
+            removal: .opacity.animation(.easeOut(duration: 0.06))
+        )
         return RemoteVoiceSurface(
-            glassStyle: hoveringControls ? .regular : .clear,
-            shimmerActive: isAnimating && !hoveringControls,
-            energy: currentVoiceEnergy
+            glassStyle: .clear,
+            shimmerActive: model.state == .preparing || model.state == .finalizing,
+            recording: model.state == .recording ? model : nil,
+            interactive: model.state == .recording
         ) {
-            Group {
-                if hoveringControls {
-                    HStack(spacing: 10) {
-                        Text("正在听")
-                        Button("取消") { model.onCancel?() }
-                        Button("完成") { model.onFinishAndPaste?() }.foregroundStyle(Color.accentColor)
+            HStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    RemoteVoiceBadge(model: model)
+                    TimelineView(.animation(paused: !isAnimating || reduceMotion || model.state == .writing)) { _ in
+                        RemoteVoiceLiquidDots(meter: model.meter, time: ProcessInfo.processInfo.systemUptime,
+                                              phase: phase, reduceMotion: reduceMotion)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: phase)
                     }
-                    .font(.system(size: 12, weight: .semibold))
+                    if !hoveringControls, let hint {
+                        Text(hint).fixedSize().contentTransition(reduceMotion ? .identity : .opacity).transition(reveal)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(model.state.progressLabel ?? (handsFree ? "正在聆听，再按结束，返回键取消" : "正在聆听，遥控器返回键取消"))
+                if hoveringControls {
+                    HStack(spacing: 4) {
+                        Button { model.onCancel?() } label: { Text("取消").frame(width: 28, height: 30).contentShape(Rectangle()) }
+                        Button { model.onFinishAndPaste?() } label: { Text("完成").frame(width: 28, height: 30).contentShape(Rectangle()) }
+                            .foregroundStyle(Color(nsColor: .linkColor))
+                    }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
-                } else {
-                    recordingIndicators
+                    .transition(reveal)
                 }
             }
             .frame(width: 126, height: 32)
+            .font(.system(size: 12, weight: .semibold))
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: hoveringControls)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: hint)
         }
         .onHover { isCapsuleHovered = $0 }
+        .transition(.opacity.combined(with: .scale(scale: 0.96)))
     }
+}
 
-    private var recordingIndicators: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isAnimating || reduceMotion)) { context in
-            let t = isAnimating && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0
-            let isWaveMode = model.state != .recording
-            let energy = currentVoiceEnergy
-            HStack(spacing: 14) {
-                liquidBadgeIcon(time: t, energy: energy, isWaveMode: isWaveMode)
-                if reduceMotion, let label = model.state.progressLabel {
-                    Text(label).font(.system(size: 12, weight: .medium))
-                } else {
-                    RemoteVoiceLiquidDots(levels: model.levels, time: t, isWaveMode: isWaveMode, reduceMotion: reduceMotion)
-                }
-            }
-            .padding(.horizontal, 4)
+extension DictationRecovery.Reason {
+    var guidance: String {
+        switch self {
+        case .chooseCaret: "请先点选要输入的位置"
+        case .dispatched: "已发送，请先核对输入框"
+        case .unconfirmed: "未确认写入，请先核对输入框"
+        case .remaining: "写入中断，请核对已输入的部分"
+        default: rawValue
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.state.progressLabel ?? "正在聆听，遥控器返回键取消")
     }
 
-    private func liquidBadgeIcon(time: TimeInterval, energy: CGFloat, isWaveMode: Bool) -> some View {
-        let pulse: CGFloat = reduceMotion ? 1.0 : 1.0 + CGFloat(sin(time * 3.8)) * 0.025 + energy * 0.055
+    var copyTitle: String {
+        switch self {
+        case .preview: "复制预览"
+        case .incomplete: "复制已识别部分"
+        case .remaining: "复制剩余部分"
+        default: "复制听写"
+        }
+    }
+}
+
+private struct RemoteVoiceBadge: View {
+    let model: RemoteVoiceOverlayModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let energy = reduceMotion || model.state != .recording ? 0 : model.glassEnergy * 0.45
         let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
         return ZStack {
             shape
                 .fill(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.22, green: 0.67, blue: 1.0),
-                            Color(red: 0.02, green: 0.46, blue: 0.96)
+                            Color(red: 0.25, green: 0.72, blue: 1.0),
+                            Color(red: 0.06, green: 0.50, blue: 0.98),
+                            Color(red: 0.02, green: 0.38, blue: 0.92)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
+            // 顶部液态弧面高光（随相位极轻摆动）
+            shape
+                .fill(
+                    RadialGradient(
+                        colors: [Color.white.opacity(0.52 + Double(energy) * 0.16), Color.white.opacity(0.08), Color.clear],
+                        center: UnitPoint(x: 0.35, y: 0.14),
+                        startRadius: 1,
+                        endRadius: 20
+                    )
+                )
+                .offset(x: energy)
+                .clipShape(shape)
+            // 底部二次折射冰蓝反光
             shape
                 .fill(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.08), Color.clear],
-                        startPoint: .top,
-                        endPoint: .center
+                        colors: [Color.clear, Color(red: 0.55, green: 0.92, blue: 1.0).opacity(0.28 + Double(energy) * 0.18)],
+                        startPoint: .center,
+                        endPoint: .bottom
                     )
                 )
             shape
-                .stroke(
+                .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.72), Color.white.opacity(0.14)],
+                        colors: [Color.white.opacity(0.78), Color(red: 0.62, green: 0.92, blue: 1.0).opacity(0.26), Color.white.opacity(0.22)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.8
+                    lineWidth: 0.85
                 )
             Image(systemName: model.state.indicatorSymbol)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-                .opacity(isWaveMode && !reduceMotion ? 0.78 + 0.22 * sin(time * 5.0) : 1.0)
+                .contentTransition(reduceMotion ? .identity : .opacity)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: model.state.indicatorSymbol)
+                .shadow(color: .black.opacity(0.24), radius: 2, y: 1)
         }
         .frame(width: 28, height: 28)
-        .scaleEffect(pulse)
-        .shadow(color: Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.32 + Double(energy) * 0.28), radius: 6, y: 2)
+        .shadow(color: Color(red: 0.10, green: 0.56, blue: 1.0).opacity(0.34 + Double(energy) * 0.32), radius: 7, y: 2.5)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.20), value: energy)
+    }
+}
+
+@available(macOS 15.0, *)
+private struct RemoteVoiceInk: TextRenderer {
+    let incoming: NSRange
+    let elapsed: Double
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        for line in layout {
+            guard elapsed < 0.2, incoming.length > 0,
+                  let start = line.flatMap(\.characterIndices).min() else { context.draw(line); continue }
+            for run in line {
+                for (glyph, index) in zip(run, run.characterIndices) {
+                    let offset = start.distance(to: index) - incoming.location
+                    guard offset >= 0, offset < incoming.length else { context.draw(glyph); continue }
+                    // 一批字同时可读，错峰只影响落定的时间，不让长句排队。
+                    let delay = min(0.06, Double(offset) * 0.018)
+                    let remaining = pow(1 - min(1, max(0, elapsed - delay) / 0.14), 2)
+                    var ink = context
+                    ink.opacity *= 1 - 0.64 * remaining
+                    ink.translateBy(x: 0, y: 1.6 * remaining)
+                    ink.draw(glyph, options: .disablesSubpixelQuantization)
+                }
+            }
+        }
+    }
+}
+
+private struct RemoteVoiceTranscriptPreview: View {
+    let model: RemoteVoiceOverlayModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if model.showsPreview {
+            let lines = RemoteVoiceOverlayModel.previewLines(model.transcript)
+            let text = model.transcript as NSString
+            let stableEnd = model.stablePrefix.utf16.count
+            let ink = scheme == .dark ? Color.white : Color(red: 0.06, green: 0.11, blue: 0.19)
+            RemoteVoiceSurface(form: .preview, glassStyle: .regular) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(lines, id: \.location) { range in
+                        let count = min(range.length, max(0, stableEnd - range.location))
+                        let stable = text.substring(with: NSRange(location: range.location, length: count)).trimmingCharacters(in: .newlines)
+                        let tentative = text.substring(with: NSRange(location: range.location + count, length: range.length - count)).trimmingCharacters(in: .newlines)
+                        let row = Text("\(Text(stable).foregroundColor(ink.opacity(0.92)))\(Text(tentative).foregroundColor(ink.opacity(0.74)))")
+                        Group {
+                            if reduceMotion || model.state == .writing {
+                                row
+                            } else if #available(macOS 15.0, *) {
+                                let change = NSIntersectionRange(range, model.arrivingText)
+                                let local = NSRange(location: change.location - range.location, length: change.length)
+                                row.keyframeAnimator(initialValue: 0.2, trigger: stable + tentative) { content, elapsed in
+                                    content.textRenderer(RemoteVoiceInk(incoming: local, elapsed: elapsed))
+                                } keyframes: { _ in
+                                    MoveKeyframe(0.0)
+                                    LinearKeyframe(0.2, duration: 0.2)
+                                }
+                            } else {
+                                row.contentTransition(.opacity).animation(.easeOut(duration: 0.14), value: stable + tentative)
+                            }
+                        }
+                        .contentTransition(.identity)
+                        .font(.system(size: 14))
+                        .lineLimit(1).minimumScaleFactor(0.9)
+                        .frame(width: 298, height: 18, alignment: .leading)
+                        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                                removal: .move(edge: .top).combined(with: .opacity)))
+                    }
+                }
+                .clipped()
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(model.transcript)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: lines.last?.location)
+            .transition(.opacity)
+        }
     }
 }
 
@@ -1150,19 +1011,57 @@ private struct RemoteVoiceSurface<Content: View>: View {
     var form: Form = .capsule
     var glassStyle: GlassStyle = .clear
     var shimmerActive: Bool = false
-    var energy: CGFloat = 0
+    var recording: RemoteVoiceOverlayModel?
+    var interactive: Bool = false
     @ViewBuilder let content: Content
 
+    @State private var pointerNormalized: CGPoint?
+    @State private var surfaceSize: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
+        let dark = scheme == .dark
+        let shape = RemoteVoiceSurfaceShape(isPreview: form == .preview)
+        let fill = dark ? Color(red: 0.08, green: 0.13, blue: 0.21) : Color(red: 0.96, green: 0.98, blue: 1)
         let padded = content
+            .foregroundStyle(dark ? Color.white : Color(red: 0.06, green: 0.11, blue: 0.19))
             .padding(.horizontal, form == .preview ? 12 : 11)
             .padding(.vertical, form == .preview ? 10 : 8)
+            .background(shape.fill(fill.opacity(glassStyle == .clear ? 0.48 : 0.78)))
 
-        if #available(macOS 26.0, *) {
-            modernLiquidGlassBody(padded)
-        } else {
-            legacyGlassBody(padded)
+        Group {
+            if reduceTransparency || contrast == .increased {
+                padded.background(shape.fill(fill))
+                    .overlay(shape.stroke(Color.primary.opacity(0.5), lineWidth: 1).allowsHitTesting(false))
+            } else if #available(macOS 26.0, *) {
+                modernLiquidGlassBody(padded)
+            } else {
+                legacyGlassBody(padded)
+            }
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { surfaceSize = proxy.size }
+                    .onChange(of: proxy.size) { _, newSize in surfaceSize = newSize }
+            }
+        )
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            guard interactive, !reduceMotion, !reduceTransparency, contrast != .increased else { return }
+            switch phase {
+            case .active(let location):
+                guard surfaceSize.width > 1, surfaceSize.height > 1 else { return }
+                pointerNormalized = CGPoint(
+                    x: min(1, max(0, location.x / surfaceSize.width)),
+                    y: min(1, max(0, location.y / surfaceSize.height))
+                )
+            case .ended: pointerNormalized = nil
+            }
+        }
+        .onChange(of: interactive) { _, active in if !active { pointerNormalized = nil } }
     }
 
     @available(macOS 26.0, *)
@@ -1173,28 +1072,28 @@ private struct RemoteVoiceSurface<Content: View>: View {
             inner
                 .glassEffect(.regular, in: rect)
                 .overlay {
-                    rect.stroke(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.45), Color.white.opacity(0.10), Color.white.opacity(0.24)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.9
+                    RemoteVoiceLiquidOptics(
+                        isPreview: true,
+                        isClearStyle: false,
+                        shimmerActive: shimmerActive,
+                        recording: recording,
+                        pointer: pointerNormalized
                     )
-                    .allowsHitTesting(false)
                 }
                 .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 6)
         } else {
             inner
-                .glassEffect(glassStyle == .clear ? .clear.interactive() : .regular, in: Capsule())
+                .glassEffect(glassStyle == .clear ? .clear : .regular, in: Capsule())
                 .overlay {
-                    RemoteVoiceLiquidRim(
+                    RemoteVoiceLiquidOptics(
+                        isPreview: false,
                         isClearStyle: glassStyle == .clear,
                         shimmerActive: shimmerActive,
-                        energy: energy
+                        recording: recording,
+                        pointer: pointerNormalized
                     )
                 }
-                .shadow(color: .black.opacity(0.26), radius: 14, x: 0, y: 6)
+                .shadow(color: .black.opacity(0.24), radius: 14, x: 0, y: 6)
         }
     }
 
@@ -1204,138 +1103,320 @@ private struct RemoteVoiceSurface<Content: View>: View {
         inner
             .background { shape.fill(.ultraThinMaterial) }
             .overlay {
-                RemoteVoiceLiquidRim(
+                RemoteVoiceLiquidOptics(
+                    isPreview: form == .preview,
                     isClearStyle: glassStyle == .clear,
                     shimmerActive: shimmerActive,
-                    energy: energy,
-                    isPreview: form == .preview
+                    recording: recording,
+                    pointer: pointerNormalized
                 )
             }
             .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 5)
     }
 }
 
-private struct RemoteVoiceLiquidRim: View {
+/// 多层物理光学液态玻璃叠层：
+/// 1) 内部顶穹弯月反射 + 缓慢游走的柔和焦散光场（随人声能量呼吸）
+/// 2) 菲涅尔顶底倒角脊线 + 三通道微弱棱镜色散光弧（青 / 白 / 淡紫）+ 内倒角二次折射环
+/// 3) 鼠标悬停实时镜面追光高光与局部边缘增亮
+private struct RemoteVoiceLiquidOptics: View {
+    let isPreview: Bool
     let isClearStyle: Bool
     let shimmerActive: Bool
-    let energy: CGFloat
-    var isPreview: Bool = false
+    let recording: RemoteVoiceOverlayModel?
+    let pointer: CGPoint?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !shimmerActive || reduceMotion)) { context in
-            let t = shimmerActive && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0
-            let angle = Angle.degrees((t * 42).truncatingRemainder(dividingBy: 360))
-            let boost = Double(energy) * 0.22
-            if isPreview {
-                let rect = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                rect.stroke(
+        opticsContent.opacity(isPreview ? 0.32 : isClearStyle ? 0.82 : 0.52)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var opticsContent: some View {
+        let dark = colorScheme == .dark
+        let boost = reduceMotion ? 0 : Double(recording?.glassEnergy ?? 0) * 0.15
+        let shape = RemoteVoiceSurfaceShape(isPreview: isPreview)
+        let domeX = pointer?.x ?? 0.45
+
+        ZStack {
+            // 1. 顶部穹顶弯月反射 + 浅色模式底部微弱玻璃厚度内阴影
+            if dark {
+                shape
+                    .fill(
+                        LinearGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: Color.white.opacity(0.22 * (isClearStyle ? 1.0 : 0.72)), location: 0.00),
+                                .init(color: Color.white.opacity(0.06 * (isClearStyle ? 1.0 : 0.65)), location: 0.28),
+                                .init(color: Color.clear, location: 0.52)
+                            ]),
+                            startPoint: UnitPoint(x: domeX, y: 0),
+                            endPoint: UnitPoint(x: 0.5, y: 1)
+                        )
+                    )
+                    .blendMode(.plusLighter)
+            } else {
+                shape
+                    .fill(
+                        LinearGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: Color.white.opacity(isClearStyle ? 0.52 : 0.36), location: 0.00),
+                                .init(color: Color.white.opacity(0.08), location: 0.34),
+                                .init(color: Color.clear, location: 0.64),
+                                .init(color: Color(red: 0.28, green: 0.42, blue: 0.68).opacity(isClearStyle ? 0.08 : 0.05), location: 1.00)
+                            ]),
+                            startPoint: UnitPoint(x: domeX, y: 0),
+                            endPoint: UnitPoint(x: 0.5, y: 1)
+                        )
+                    )
+            }
+
+            // 2. 内部焦散流动光场（深色用 plusLighter 提亮，浅色用冷蓝/淡紫玻璃折射色彩防过曝）
+            if shimmerActive && !reduceMotion {
+                let intensity = isClearStyle ? 0.035 : 0.02
+                let tint1 = dark ? Color(red: 0.48, green: 0.88, blue: 1.0) : Color(red: 0.22, green: 0.66, blue: 0.98)
+                let tint2 = dark ? Color(red: 0.74, green: 0.64, blue: 1.0) : Color(red: 0.56, green: 0.44, blue: 0.95)
+                GeometryReader { box in
+                    let size = box.size
+                    caustic(tint1, radius: isPreview ? 140 : 72)
+                        .phaseAnimator([false, true]) { light, far in
+                            light.position(x: size.width * (far ? 0.56 : 0.10), y: size.height * (far ? 0.53 : 0.21))
+                        } animation: { _ in .easeInOut(duration: 3.9) }
+                    caustic(tint2, radius: isPreview ? 130 : 66)
+                        .phaseAnimator([false, true]) { light, far in
+                            light.position(x: size.width * (far ? 0.48 : 0.92), y: size.height * (far ? 0.49 : 0.82))
+                        } animation: { _ in .easeInOut(duration: 5.1) }
+                        .opacity(0.78)
+                }
+                .opacity(intensity)
+                .blendMode(dark ? .plusLighter : .normal)
+            }
+
+            // 3. 鼠标实时镜面追光光斑（Pointer Specular Glint）
+            if let p = pointer {
+                let pt = UnitPoint(x: p.x, y: p.y)
+                shape
+                    .fill(
+                        RadialGradient(
+                            colors: dark
+                                ? [Color.white.opacity(0.24), Color(red: 0.66, green: 0.92, blue: 1.0).opacity(0.08), Color.clear]
+                                : [Color.white.opacity(0.68), Color(red: 0.32, green: 0.70, blue: 1.0).opacity(0.14), Color.clear],
+                            center: pt,
+                            startRadius: 1,
+                            endRadius: isPreview ? 110 : 62
+                        )
+                    )
+                    .blendMode(dark ? .plusLighter : .normal)
+            }
+
+            // 4. 浅色壁纸极细物理外轮廓（保证高亮度白背景下玻璃边界清晰利落）
+            if !dark {
+                strokeShape(inset: 0)
+                    .stroke(Color(red: 0.15, green: 0.24, blue: 0.40).opacity(0.14), lineWidth: 0.7)
+            }
+
+            // 5. 静态物理菲涅尔顶底折射脊线（顶部强天光 + 底部二次内反射）
+            strokeShape(inset: 0.5)
+                .stroke(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.12), Color.white.opacity(0.28)],
+                        gradient: Gradient(stops: dark
+                            ? [
+                                .init(color: Color.white.opacity(0.62), location: 0.00),
+                                .init(color: Color.white.opacity(0.14), location: 0.34),
+                                .init(color: Color.white.opacity(0.06), location: 0.66),
+                                .init(color: Color(red: 0.78, green: 0.92, blue: 1.0).opacity(0.30), location: 1.00)
+                            ]
+                            : [
+                                .init(color: Color.white.opacity(0.95), location: 0.00),
+                                .init(color: Color.white.opacity(0.32), location: 0.35),
+                                .init(color: Color(red: 0.30, green: 0.52, blue: 0.82).opacity(0.10), location: 0.70),
+                                .init(color: Color(red: 0.25, green: 0.55, blue: 0.92).opacity(0.28), location: 1.00)
+                            ]),
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: isClearStyle ? 1.1 : 0.95
+                )
+                .blendMode(dark ? .plusLighter : .normal)
+
+            // 6. 三通道棱镜色散流动光弧（冰青 / 晶透白 / 淡紫，相位微错位模拟玻璃色散）
+            if shimmerActive && !reduceMotion {
+                let prismGain = isClearStyle ? 0.46 : 0.28
+                // 冷青波长通道（-10° 相位偏移）
+                let cyan = (dark ? Color(red: 0.40, green: 0.88, blue: 1.0) : Color(red: 0.14, green: 0.64, blue: 0.98)).opacity(0.43 * prismGain)
+                // 主晶透镜面高光通道（0°）
+                let glint = Color.white.opacity(isClearStyle ? 0.88 : 0.65)
+                // 极淡紫晶波长通道（+11° 相位偏移）
+                let violet = (dark ? Color(red: 0.80, green: 0.68, blue: 1.0) : Color(red: 0.52, green: 0.38, blue: 0.96)).opacity(0.35 * prismGain)
+                GeometryReader { box in
+                    let side = hypot(box.size.width, box.size.height) + 2
+                    AngularGradient(stops: [
+                        .init(color: glint, location: 0), .init(color: violet, location: 0.031),
+                        .init(color: .clear, location: 0.20), .init(color: .clear, location: 0.37),
+                        .init(color: cyan, location: 0.472), .init(color: glint.opacity(0.7), location: 0.5),
+                        .init(color: violet, location: 0.531), .init(color: .clear, location: 0.68),
+                        .init(color: .clear, location: 0.82), .init(color: cyan, location: 0.972),
+                        .init(color: glint, location: 1)
+                    ], center: .center)
+                    .frame(width: side, height: side)
+                    // 非匀速优雅巡游角度：避免机械单调转圈，模拟环境光掠过曲面倒角
+                    .phaseAnimator([false, true]) { ring, far in
+                        ring.rotationEffect(.degrees(far ? 158 : -24))
+                    } animation: { _ in .easeInOut(duration: 6.8) }
+                    .position(x: box.size.width / 2, y: box.size.height / 2)
+                }
+                .opacity(0.86 + 0.14 * boost)
+                .mask(strokeShape(inset: 0.65).stroke(lineWidth: isClearStyle ? 1.5 : 1.1))
+                .blendMode(dark ? .plusLighter : .normal)
+            }
+
+            // 7. 鼠标落点边缘折射增亮（光标靠近哪侧，哪侧倒角亮起高光弧）
+            if let p = pointer {
+                let rad = atan2(Double(p.y - 0.5), Double(p.x - 0.5))
+                if !dark {
+                    chromaticRimArc(
+                        angle: Angle(radians: rad),
+                        tint: Color(red: 0.22, green: 0.64, blue: 1.0),
+                        opacity: 0.52,
+                        lineWidth: 1.8,
+                        additive: false
+                    )
+                }
+                chromaticRimArc(
+                    angle: Angle(radians: rad),
+                    tint: Color.white,
+                    opacity: dark ? 0.68 : 0.92,
+                    lineWidth: 1.3,
+                    additive: dark
+                )
+            }
+
+            // 8. 内缩二次折射倒角环（模拟玻璃实体壁厚感）
+            strokeShape(inset: 2.2)
+                .stroke(
+                    LinearGradient(
+                        colors: dark
+                            ? [
+                                Color.white.opacity(isClearStyle ? 0.36 : 0.23),
+                                Color.white.opacity(0.02),
+                                Color(red: 0.65, green: 0.92, blue: 1.0).opacity(isClearStyle ? 0.12 : 0.06),
+                                Color.white.opacity(isClearStyle ? 0.26 : 0.16)
+                            ]
+                            : [
+                                Color.white.opacity(isClearStyle ? 0.72 : 0.48),
+                                Color.clear,
+                                Color(red: 0.22, green: 0.56, blue: 0.95).opacity(isClearStyle ? 0.16 : 0.10),
+                                Color.white.opacity(isClearStyle ? 0.45 : 0.30)
+                            ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.75
                 )
-            } else {
-                ZStack {
-                    // 外圈镜面流光折射边（随时间和声波能量流动变化）
-                    Capsule()
-                        .strokeBorder(
-                            AngularGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: Color.white.opacity((isClearStyle ? 0.88 : 0.55) + boost), location: 0.00),
-                                    .init(color: Color(red: 0.65, green: 0.94, blue: 1.0).opacity(0.28 + boost * 0.6), location: 0.16),
-                                    .init(color: Color.white.opacity(0.12), location: 0.36),
-                                    .init(color: Color.white.opacity((isClearStyle ? 0.68 : 0.40) + boost * 0.8), location: 0.52),
-                                    .init(color: Color(red: 0.58, green: 0.88, blue: 1.0).opacity(0.22), location: 0.72),
-                                    .init(color: Color.white.opacity(0.14), location: 0.86),
-                                    .init(color: Color.white.opacity((isClearStyle ? 0.88 : 0.55) + boost), location: 1.00)
-                                ]),
-                                center: .center,
-                                angle: angle
-                            ),
-                            lineWidth: isClearStyle ? 1.25 : 0.95
-                        )
-                        .blendMode(.plusLighter)
-
-                    // 内圈二次光学透镜折射环（复刻 Apple Liquid Glass 标志性双层玻璃厚度感）
-                    if isClearStyle {
-                        Capsule()
-                            .inset(by: 2.6)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.36 + boost * 0.5),
-                                        Color.white.opacity(0.04),
-                                        Color(red: 0.68, green: 0.95, blue: 1.0).opacity(0.12),
-                                        Color.white.opacity(0.26 + boost * 0.4)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.8
-                            )
-                            .blendMode(.plusLighter)
-                    }
-                }
-            }
+                .opacity(dark ? 0.78 + 0.22 * boost : 1)
+                .blendMode(dark ? .plusLighter : .normal)
         }
-        .allowsHitTesting(false)
+        .clipShape(shape)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: boost)
+    }
+
+    private func strokeShape(inset: CGFloat) -> RemoteVoiceSurfaceShape {
+        RemoteVoiceSurfaceShape(isPreview: isPreview, inset: inset)
+    }
+
+    private func caustic(_ tint: Color, radius: CGFloat) -> some View {
+        RadialGradient(colors: [tint, .clear], center: .center, startRadius: 2, endRadius: radius)
+            .frame(width: radius * 2, height: radius * 2)
+    }
+
+    private func chromaticRimArc(angle: Angle, tint: Color, opacity: Double, lineWidth: CGFloat, additive: Bool) -> some View {
+        let clamped = min(0.95, max(0, opacity))
+        let stops: [Gradient.Stop] = [
+            .init(color: tint.opacity(clamped), location: 0.00),
+            .init(color: tint.opacity(clamped * 0.32), location: 0.11),
+            .init(color: .clear, location: 0.24),
+            .init(color: .clear, location: 0.76),
+            .init(color: tint.opacity(clamped * 0.32), location: 0.89),
+            .init(color: tint.opacity(clamped), location: 1.00)
+        ]
+        return strokeShape(inset: 0.65)
+            .stroke(
+                AngularGradient(gradient: Gradient(stops: stops), center: .center, angle: angle),
+                lineWidth: lineWidth
+            )
+            .blendMode(additive ? .plusLighter : .normal)
     }
 }
 
 private struct RemoteVoiceSurfaceShape: Shape {
     let isPreview: Bool
+    var inset: CGFloat = 0
     func path(in rect: CGRect) -> Path {
-        guard isPreview else { return Capsule().path(in: rect) }
-        return RoundedRectangle(cornerRadius: 16, style: .continuous).path(in: rect)
+        let r = rect.insetBy(dx: inset, dy: inset)
+        guard isPreview else { return Capsule().path(in: r) }
+        return RoundedRectangle(cornerRadius: max(4, 16 - inset), style: .continuous).path(in: r)
     }
 }
 
-private struct RemoteVoiceLiquidDots: View {
-    let levels: [Float]
+extension DictationLevelMeter {
+    func dotAmplitude(_ index: Int, at time: TimeInterval, waveMix: CGFloat) -> CGFloat {
+        // 相邻圆点共享采样，短音会连续传到下一点，不会隔一帧消失。
+        let pulse = CGFloat((sin(time * 5.2 + Double(index) * 0.78) + 1) * 0.5)
+        let wave = 0.24 + 0.11 * CGFloat(sin(time * 4.7 - Double(index) * 1.05))
+        if waveMix >= 1 { return wave }
+        func sample(_ offset: Int) -> CGFloat {
+            CGFloat(level(forDot: index + offset, of: levels.count, at: time))
+        }
+        // 遥控器停止送包时，最后一个响音也应自然衰减。
+        let fade = CGFloat(min(1, max(0, (time - transitionStart - 0.16) / 0.24)))
+        let volume = (sample(0) + 2 * sample(1) + 3 * sample(2) + 4 * sample(3) + 3 * sample(4)) / 13
+            * (1 - fade * fade * (3 - 2 * fade))
+        let voice = 0.08 + volume * 0.58 + pulse * (0.08 + 0.26 * volume)
+        return voice + (wave - voice) * waveMix
+    }
+}
+
+private struct RemoteVoiceLiquidDots: View, Animatable {
+    let meter: DictationLevelMeter
     let time: TimeInterval
-    let isWaveMode: Bool
+    var phase: CGFloat
     let reduceMotion: Bool
     private let dotCount = 5
+    @Environment(\.colorScheme) private var colorScheme
+    var animatableData: CGFloat {
+        get { phase }
+        set { phase = newValue }
+    }
 
     var body: some View {
-        HStack(spacing: 7.5) {
-            ForEach(0..<dotCount, id: \.self) { index in
-                let amp = amplitude(for: index)
-                let scale = reduceMotion ? 1.0 : (0.88 + amp * 0.34)
-                let yOffset = reduceMotion ? 0.0 : (-amp * 3.8)
-                let opacity = reduceMotion ? 0.9 : (0.72 + amp * 0.28)
-                Circle()
-                    .fill(Color.white.opacity(opacity))
-                    .frame(width: 6.2, height: 6.2)
-                    .scaleEffect(scale)
-                    .offset(y: yOffset)
-                    .shadow(color: Color.white.opacity(0.45 * amp), radius: 3.5, y: 0)
+        let dark = colorScheme == .dark
+        let gradient = Gradient(colors: dark
+            ? [.white, Color(red: 0.84, green: 0.96, blue: 1.0), Color(red: 0.62, green: 0.88, blue: 1.0)]
+            : [Color(red: 0.42, green: 0.78, blue: 1.0), Color(red: 0.08, green: 0.48, blue: 0.96), Color(red: 0.04, green: 0.32, blue: 0.80)])
+        Canvas { context, size in
+            let settle = min(1, max(0, phase - 1))
+            let spacing = min(13.7, max(0, size.width - 6) / 4) * (1 - 0.17 * settle)
+            let compact = min(1, max(0, (spacing - 6) / 5))
+            for index in 0..<dotCount {
+                let amplitude = meter.dotAmplitude(index, at: time, waveMix: settle)
+                let idle = 0.23 + 0.065 * CGFloat(sin(time * 2.9))
+                let amp = reduceMotion ? 0.24 : phase < 1 ? idle + (amplitude - idle) * phase
+                    : amplitude + (0.24 - amplitude) * max(0, phase - 2)
+                let diameter = 4.1 + compact * 1.5 + amp * 1.6
+                let x = size.width / 2 + CGFloat(index - dotCount / 2) * spacing
+                let y = size.height / 2 + (0.24 - amp) * 5.6
+                let height = diameter * (1 + amp * 0.06)
+                let rect = CGRect(x: x - diameter / 2, y: y - height / 2, width: diameter, height: height)
+                context.opacity = reduceMotion ? 0.9 : 0.82 + amp * 0.18
+                context.fill(Path(ellipseIn: rect), with: .radialGradient(gradient,
+                    center: CGPoint(x: rect.minX + diameter * 0.34, y: rect.minY + diameter * 0.28),
+                    startRadius: 0.3, endRadius: diameter * 0.78))
             }
         }
         .frame(height: 24)
+        .shadow(color: (dark ? Color.cyan : .blue).opacity(0.20), radius: 2.5, y: dark ? 0 : 1)
         .allowsHitTesting(false)
-    }
-
-    private func amplitude(for index: Int) -> CGFloat {
-        if reduceMotion { return 0.35 }
-        let phase = time * (isWaveMode ? 5.2 : 3.2) - Double(index) * 0.65
-        let wave = CGFloat((sin(phase) + 1) * 0.5)
-        if isWaveMode {
-            return 0.15 + wave * 0.85
-        }
-        let sample: CGFloat = {
-            guard !levels.isEmpty else { return 0 }
-            let bucket = max(1, levels.count / dotCount)
-            let start = min(levels.count - 1, index * bucket)
-            let end = min(levels.count, start + bucket)
-            let slice = levels[start..<end]
-            let peak = slice.max() ?? 0
-            return CGFloat(min(1, max(0, peak * 1.35)))
-        }()
-        return min(1, sample * 0.85 + wave * 0.22)
     }
 }
 
@@ -1362,14 +1443,6 @@ enum ChromecastRemote {
         return ["chromecast remote", "chromecast voice remote", "chromecast with google tv remote"].contains(normalized)
     }
 
-    static func keyMatchesMicrophone(source: String?, microphone: UUID?, paired: [String: UUID],
-                                     keyCount: Int, voiceCount: Int) -> Bool {
-        if let source, let linked = paired[source] { return linked == microphone }
-        guard keyCount > 1 || voiceCount > 1 else { return true }
-        guard let source, let microphone else { return false }
-        return UUID(uuidString: source) == microphone
-    }
-
     static func nextCandidate(_ live: [(id: UUID, name: String?)], excluding skipped: Set<UUID>) -> UUID? {
         live.filter { !skipped.contains($0.id) }.min {
             let lhs = matchesName($0.name), rhs = matchesName($1.name)
@@ -1385,19 +1458,12 @@ enum RemoteKeyState {
 final class RemoteKeyMonitor {
     private var manager: IOHIDManager?
     private var devices: [UInt: IOReturn] = [:]
-    private var identities: [UInt: String] = [:]
-    var sourceIdentity: String? { owner.flatMap { identities[$0] } }
-    var readyIdentities: Set<String> { Set(devices.compactMap { $0.value == kIOReturnSuccess ? identities[$0.key] : nil }) }
-    private var owner: UInt?
+    private var backHeld = Set<UInt>()
     private var managerDenied = false
     private var lastAccessGranted = false
-    private var activeUsage: UInt16?
-    private let repeatScheduler = MainScheduler()
-    private let releaseScheduler = MainScheduler()
     private var lastHIDActivity: ContinuousClock.Instant?
 
-    var onUsageReceived: ((UInt16, Bool) -> Void)?
-    var onUsageReleased: ((UInt16) -> Void)?
+    var onBackPressed: (() -> Void)?
     var onStatusChanged: ((RemoteKeyState) -> Void)?
     var onRemoteWake: (() -> Void)?
 
@@ -1422,8 +1488,7 @@ final class RemoteKeyMonitor {
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerSetDeviceMatchingMultiple(manager, ChromecastRemote.hidMatches as CFArray)
         IOHIDManagerRegisterDeviceMatchingCallback(manager, { ctx, result, _, device in
-            let physical = IOHIDDeviceGetProperty(device, kIOHIDPhysicalDeviceUniqueIDKey as CFString) as? String
-            RemoteKeyMonitor.fromContext(ctx)?.deviceAdded(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), result: result, identity: physical)
+            RemoteKeyMonitor.fromContext(ctx)?.deviceAdded(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), result: result)
         }, context)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { ctx, _, _, device in
             RemoteKeyMonitor.fromContext(ctx)?.deviceRemoved(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()))
@@ -1444,8 +1509,7 @@ final class RemoteKeyMonitor {
             IOHIDManagerClose(manager, 0)
             self.manager = nil
         }
-        resetPressedState()
-        devices.removeAll(); identities.removeAll(); managerDenied = false
+        backHeld.removeAll(); devices.removeAll(); managerDenied = false
         onStatusChanged?(state)
     }
 
@@ -1456,56 +1520,33 @@ final class RemoteKeyMonitor {
         lastAccessGranted = granted
     }
 
-    func deviceAdded(_ id: UInt, result: IOReturn, identity: String? = nil) {
+    func deviceAdded(_ id: UInt, result: IOReturn) {
         let wasReady = state == .ready
         devices[id] = result
-        identities[id] = identity?.isEmpty == false ? identity : "hid-\(id)"
         onStatusChanged?(state)
         if !wasReady, state == .ready { lastHIDActivity = .now; onRemoteWake?() }
     }
 
     func deviceRemoved(_ id: UInt) {
-        devices.removeValue(forKey: id); identities.removeValue(forKey: id)
-        if owner == id { resetPressedState() }
+        devices.removeValue(forKey: id); backHeld.remove(id)
         onStatusChanged?(state)
     }
 
     func receive(_ data: Data, reportID: UInt32, from id: UInt) {
-        guard devices[id] == kIOReturnSuccess, reportID == 2, owner == nil || owner == id else { return }
+        guard devices[id] == kIOReturnSuccess, reportID == 2 else { return }
         let bytes = Array(data)
         guard bytes.count == 2 || (bytes.count == 3 && bytes[0] == 2) else { return }
         let usage = UInt16(bytes[bytes.count - 2]) | UInt16(bytes[bytes.count - 1]) << 8
         if usage != 0 {
             let now = ContinuousClock.now
-            if let lastHIDActivity, now - lastHIDActivity >= .seconds(4) { onRemoteWake?() }
+            if let lastHIDActivity, now - lastHIDActivity >= .seconds(4) {
+                backHeld.removeAll()
+                onRemoteWake?()
+            }
             lastHIDActivity = now
         }
-        owner = usage == 0 ? nil : id
-        handleUsagePacket(usage)
-        if usage != 0 { releaseScheduler.after(8) { [weak self] in self?.resetPressedState() } }
-    }
-
-    func resetPressedState() {
-        owner = nil
-        releaseActiveUsage()
-    }
-
-    private func releaseActiveUsage() {
-        releaseScheduler.cancel()
-        repeatScheduler.cancel()
-        if let previous = activeUsage { activeUsage = nil; onUsageReleased?(previous) }
-    }
-
-    private func handleUsagePacket(_ usage: UInt16) {
-        guard activeUsage != usage else { return }
-        releaseActiveUsage()
-        guard usage != 0 else { return }
-        activeUsage = usage
-        onUsageReceived?(usage, false)
-        repeatScheduler.repeating(0.09, delay: 0.38) { [weak self] in
-            guard let self, self.activeUsage == usage else { return }
-            self.onUsageReceived?(usage, true)
-        }
+        guard usage == 0x0224 else { backHeld.remove(id); return }
+        if backHeld.insert(id).inserted { onBackPressed?() }
     }
 }
 
@@ -1696,6 +1737,8 @@ final class RemoteVoiceDictationManager {
         }
     }
 
+    func preflight() { if let model = QwenModel.preferred.available() { qwen?.preflight(model) } }
+
     func warmUp() { if let model = QwenModel.preferred.available() { qwen?.warmUp(model) } }
 
     func retry(_ samples: [Float], prompt: String) async -> SpeechOutput {
@@ -1852,7 +1895,7 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
         guard running else { return }
         if central.state == .poweredOn { connectIfAvailable(); return }
         clearConnection(); availableDevices = []; attempted.removeAll(); incompatible.removeAll()
-        if central.state == .unauthorized { BridgeLogger.shared.log("蓝牙权限未授权：语音键暂不可用（不影响其它 14 个按键）") }
+        if central.state == .unauthorized { BridgeLogger.shared.log("蓝牙权限未授权，遥控器语音暂不可用") }
     }
 
     func remoteDidWake() {
@@ -2146,84 +2189,21 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
 final class BridgeViewModel: ObservableObject {
     @Published var downloadToShow: QwenModel?
     @Published var isAccessibilityTrusted = false
-    @Published var isForwardingEnabled = true
+    @Published var isDictationEnabled = true
     @Published var keyState = RemoteKeyState.disconnected
     @Published var voiceConnected = false
-    @Published var keyDeviceCount = 0
     @Published var voiceDevices: [VoiceDevice] = []
     @Published var activeVoice: UUID?
-    @Published var awaitingKeyBinding = false
+    @Published var lastSignalSummary = ""
     var connectionText: String {
-        if keyDeviceCount > 1 || voiceDevices.count > 1 {
-            let microphone = voiceDevices.first(where: { $0.id == activeVoice })?.label ?? "未连接"
-            return "按键设备 \(keyDeviceCount) 只 · 语音 \(microphone)"
+        guard voiceConnected else { return "语音未连接" }
+        if voiceDevices.count > 1, let activeVoice {
+            return "语音已连接 · \(activeVoice.uuidString.suffix(4))"
         }
-        switch keyState {
-        case .ready: return voiceConnected ? "遥控器已连接" : "按键已连接"
-        case .needsPermission: return voiceConnected ? "语音已连接 · 按键需输入监控权限" : "按键需输入监控权限"
-        case .unavailable: return voiceConnected ? "语音已连接 · 按键不可用" : "遥控器按键不可用"
-        case .disconnected: return voiceConnected ? "语音已连接" : "遥控器未连接"
-        }
+        return "语音已连接"
     }
-    @Published var isMouseMode = true
-    @Published var lastSignalSummary = "按下遥控器任意键即可实时查看响应"
-    @Published var keymap: [String: KeyMapping] = [:]
 
     weak var controller: AppDelegate?
-}
-
-enum RecordedShortcut {
-    case keyCombo(keyCode: UInt16, modifiers: [String])
-    case doubleModifier(String)
-}
-
-final class ShortcutRecorderSession: ObservableObject {
-    @Published var recordingCode: String?
-    private var monitor: Any?
-    private var activeSoloModifier: String?
-    private var lastTap: (modifier: String, date: Date)?
-
-    func toggleRecording(for code: String, onCaptured: @escaping (RecordedShortcut) -> Void) {
-        if recordingCode == code { stop(); return }
-        start(for: code, onCaptured: onCaptured)
-    }
-
-    func start(for code: String, onCaptured: @escaping (RecordedShortcut) -> Void) {
-        stop()
-        recordingCode = code
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            guard let self, self.recordingCode == code else { return event }
-            if event.type == .flagsChanged {
-                let flags = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
-                if let solo = KeymapStore.singleModifierName(from: flags) {
-                    self.activeSoloModifier = solo
-                } else if flags.isEmpty, let released = self.activeSoloModifier {
-                    self.activeSoloModifier = nil
-                    let now = Date()
-                    if let prev = self.lastTap, prev.modifier == released, now.timeIntervalSince(prev.date) <= 0.45 {
-                        self.stop(); onCaptured(.doubleModifier(released)); return nil
-                    }
-                    self.lastTap = (released, now)
-                } else {
-                    self.activeSoloModifier = nil; self.lastTap = nil
-                }
-                return nil
-            }
-            self.activeSoloModifier = nil; self.lastTap = nil
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if event.keyCode == 53 && flags.isEmpty { self.stop(); return nil }
-            self.stop()
-            onCaptured(.keyCombo(keyCode: event.keyCode, modifiers: KeymapStore.modifierNames(from: flags)))
-            return nil
-        }
-    }
-
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-        activeSoloModifier = nil; lastTap = nil; recordingCode = nil
-    }
-
-    deinit { stop() }
 }
 
 private func formatBytes(_ value: Int) -> String {
@@ -2259,7 +2239,6 @@ struct QwenModelSettings: View {
     @ObservedObject private var fast = QwenModelStore.fast
     @ObservedObject private var accurate = QwenModelStore.accurate
     @Binding var downloadToShow: QwenModel?
-    var configureVoiceKey: (() -> Void)?
 
     var body: some View {
         let selection = Binding(get: { downloadToShow ?? preferred }, set: { preferred = $0; downloadToShow = nil })
@@ -2269,7 +2248,7 @@ struct QwenModelSettings: View {
                 Text(QwenModel.accurate.title).tag(QwenModel.accurate)
                 Text(QwenModel.fast.title).tag(QwenModel.fast)
             }.pickerStyle(.segmented)
-            QwenDownloadView(store: selection.wrappedValue == .accurate ? accurate : fast, activeModel: active, configureVoiceKey: configureVoiceKey)
+            QwenDownloadView(store: selection.wrappedValue == .accurate ? accurate : fast, activeModel: active)
                 .id(selection.wrappedValue)
         }
         .task {
@@ -2284,7 +2263,6 @@ struct QwenModelSettings: View {
 struct QwenDownloadView: View {
     @ObservedObject var store: QwenModelStore
     var activeModel: QwenModel?
-    var configureVoiceKey: (() -> Void)?
     @State private var confirmDiscard = false
 
     private var status: String {
@@ -2313,7 +2291,6 @@ struct QwenDownloadView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(store.needsRepair ? "所选模型需要修复" : activeModel.map { "本地听写已就绪 · \($0.title)" } ?? "下载完成后即可离线听写")
-                if let configureVoiceKey { Button("将语音键用于听写", action: configureVoiceKey) }
                 Spacer()
                 if store.active {
                     Button("暂停") { store.pause() }.disabled(store.phase == .pausing || store.phase == .installing)
@@ -2352,46 +2329,24 @@ private extension View {
 
 struct SettingsRootView: View {
     @ObservedObject var model: BridgeViewModel
-    @StateObject private var recorder = ShortcutRecorderSession()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             headerCard
-            HStack(alignment: .firstTextBaseline) {
-                Text("按键功能设置").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Text("点击右侧「录制」即可绑定自定义快捷键，按 Esc 取消").font(.system(size: 11)).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 14) {
+                if QwenModelStore.hasRuntime {
+                    QwenModelSettings(downloadToShow: $model.downloadToShow)
+                    Divider()
+                }
+                DictationVocabularySettings()
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(KeymapStore.sections) { section in
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(section.title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 4)
-                            VStack(spacing: 0) {
-                                ForEach(section.keys, id: \.code) { key in
-                                    keyRow(key)
-                                    if key.code != section.keys.last?.code { Divider().opacity(0.42).padding(.leading, 48) }
-                                }
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 4).settingsCard(radius: 12)
-                        }
-                    }
-                }.padding(.vertical, 2)
-            }.scrollIndicators(.hidden)
-            HStack(spacing: 10) {
-                footerButton("试一下静音效果", icon: "speaker.slash") { model.controller?.runMuteTest() }
-                Spacer()
-                footerButton("恢复默认设置", icon: "arrow.counterclockwise") { recorder.stop(); model.controller?.resetDefaultKeymap() }
-            }
+            .padding(16).settingsCard(radius: 14)
         }
-        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 18)
-        .frame(width: 640, height: 730).background(Color(nsColor: .windowBackgroundColor))
-        .onDisappear { recorder.stop(); model.downloadToShow = nil }
-    }
-
-    private func footerButton(_ title: LocalizedStringKey, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Label(title, systemImage: icon).font(.system(size: 12, weight: .medium)) }
-            .buttonStyle(.bordered).controlSize(.regular).focusEffectDisabled()
+        .padding(18)
+        .frame(width: 620)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onDisappear { model.downloadToShow = nil }
     }
 
     private var headerCard: some View {
@@ -2400,75 +2355,48 @@ struct SettingsRootView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: model.isMouseMode ? "computermouse.fill" : "av.remote.fill")
+                    Image(systemName: "mic.fill")
                         .font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
                 }.frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Chromecast 遥控器").font(.system(size: 15, weight: .semibold))
+                    Text("遥控器听写").font(.system(size: 15, weight: .semibold))
                     HStack(spacing: 8) {
-                        statusPill(color: model.keyState == .ready || model.voiceConnected ? .green : .orange, text: model.connectionText)
+                        statusPill(color: model.voiceConnected ? .green : .orange, text: model.connectionText)
                         statusPill(color: model.isAccessibilityTrusted ? .blue : .orange,
-                                   text: model.isAccessibilityTrusted ? "系统控制已就绪" : "需要辅助功能权限")
+                                   text: model.isAccessibilityTrusted ? "辅助功能已授权" : "需要辅助功能权限")
                     }
                 }
                 Spacer()
-                if model.voiceDevices.count > 1 {
-                    Menu("选择语音遥控器") {
-                        ForEach(model.voiceDevices) { device in Button(device.label) { model.controller?.chooseMicrophone(device.id) } }
+                Toggle("启用听写", isOn: Binding(get: { model.isDictationEnabled }, set: { enabled in
+                    if enabled != model.isDictationEnabled { model.controller?.toggleEnabled() }
+                })).toggleStyle(.switch).controlSize(.small)
+            }
+            if model.voiceDevices.count > 1 || !model.isAccessibilityTrusted || model.keyState == .needsPermission {
+                HStack(spacing: 12) {
+                    if model.voiceDevices.count > 1 {
+                        Menu("选择语音遥控器") {
+                            ForEach(model.voiceDevices) { device in Button(device.label) { model.controller?.chooseMicrophone(device.id) } }
+                        }
                     }
-                }
-                if model.keyDeviceCount > 1 || model.voiceDevices.count > 1 {
-                    Button(model.awaitingKeyBinding ? "请在同一遥控器上按确认键" : "关联当前语音遥控器的按键") {
-                        model.controller?.beginKeyBinding()
-                    }.disabled(model.activeVoice == nil)
-                }
-                if model.keyState == .needsPermission {
-                    Button("授权输入监控") { model.controller?.requestInputMonitoring() }.controlSize(.small)
-                }
-                if !model.isAccessibilityTrusted {
-                    Button("前往授权") { model.controller?.requestAccessibility() }
-                        .buttonStyle(.borderedProminent).controlSize(.small).focusEffectDisabled()
-                }
+                    if model.keyState == .needsPermission {
+                        Button("启用返回键取消听写") { model.controller?.requestInputMonitoring() }
+                            .help("仅返回键和唤醒重连需要输入监控权限，语音键可独立使用。")
+                    }
+                    Spacer()
+                    if !model.isAccessibilityTrusted {
+                        Button("授权辅助功能") { model.controller?.requestAccessibility() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }.controlSize(.small)
             }
-            Divider().opacity(0.42)
-            VStack(alignment: .leading, spacing: 6) {
-                if QwenModelStore.hasRuntime {
-                    let preset = KeymapStore.presets.first { $0.mapping.type == "remote_dictation" && model.keymap["voice"]?.type.lowercased() != "remote_dictation" }
-                    QwenModelSettings(downloadToShow: $model.downloadToShow, configureVoiceKey: preset.map { item in { model.controller?.updateKeyMapping(code: "voice", preset: item) } })
-                }
-                DictationVocabularySettings()
+            Divider()
+            Text(model.isDictationEnabled ? "按住语音键说话，松开输入。也可以短按开始，再按结束。" : "听写已暂停")
+                .font(.callout).foregroundStyle(.secondary)
+            if model.isDictationEnabled && !model.lastSignalSummary.isEmpty {
+                Text(model.lastSignalSummary).font(.caption).foregroundStyle(.secondary)
             }
-            Divider().opacity(0.42)
-            HStack(spacing: 18) {
-                modeToggle("飞鼠模式", detail: "方向键控制指针，OK 左键、返回右键", icon: "computermouse",
-                           color: .accentColor, value: \.isMouseMode) { model.controller?.toggleMouseModeAction() }
-                Divider().frame(height: 26).opacity(0.45)
-                modeToggle("启用遥控器控制", detail: model.isForwardingEnabled ? "按键会实时控制你的 Mac" : "已暂停响应遥控器按键",
-                           icon: "bolt.circle", color: .green, value: \.isForwardingEnabled) { model.controller?.toggleEnabled() }
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.accentColor.opacity(0.85))
-                Text(model.lastSignalSummary).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                Spacer()
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.primary.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(14).settingsCard(radius: 14)
-    }
-
-    private func modeToggle(_ title: String, detail: String, icon: String, color: Color,
-                            value: KeyPath<BridgeViewModel, Bool>, toggle: @escaping () -> Void) -> some View {
-        let binding = Binding(get: { model[keyPath: value] }, set: { if $0 != model[keyPath: value] { toggle() } })
-        return HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 12.5, weight: .medium)).foregroundStyle(binding.wrappedValue ? color : .secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 12.5, weight: .medium))
-                Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 6)
-            Toggle("", isOn: binding).labelsHidden().toggleStyle(.switch).controlSize(.small).focusEffectDisabled()
-        }.frame(maxWidth: .infinity)
+        .padding(16).settingsCard(radius: 14)
     }
 
     private func statusPill(color: Color, text: String) -> some View {
@@ -2477,44 +2405,6 @@ struct SettingsRootView: View {
             Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         }.padding(.horizontal, 8).padding(.vertical, 3).background(color.opacity(0.10)).clipShape(Capsule())
     }
-
-    private func keyRow(_ key: RemoteKeySection.Key) -> some View {
-        let code = key.code, mapping = model.keymap[code]
-        let selectedTag = mapping.flatMap { current in KeymapStore.presets.first { $0.matches(current) }?.id } ?? -1
-        let isRecording = recorder.recordingCode == code
-        let customSummary = selectedTag == -1 ? mapping?.shortcutTitle : nil
-        let binding = Binding(get: { selectedTag }, set: { tag in
-            recorder.stop()
-            if tag >= 0, let preset = KeymapStore.presets.first(where: { $0.id == tag }) {
-                model.controller?.updateKeyMapping(code: code, preset: preset)
-            }
-        })
-        return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(code == "voice" ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055))
-                Image(systemName: key.symbol).font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(code == "voice" ? Color.accentColor : .secondary)
-            }.frame(width: 28, height: 28)
-            Text(key.title).font(.system(size: 13, weight: .medium)).frame(width: 118, alignment: .leading).help("硬件键码：\(code)")
-            Picker("", selection: binding) {
-                if selectedTag == -1 { Text(customSummary.map { "自定义：\($0)" } ?? "自定义动作").tag(-1) }
-                ForEach(KeymapStore.presets) { preset in Text(preset.title).tag(preset.id) }
-            }.labelsHidden().focusEffectDisabled().frame(maxWidth: .infinity)
-            Button {
-                recorder.toggleRecording(for: code) { model.controller?.updateShortcut(code: code, recorded: $0) }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isRecording ? "record.circle.fill" : "keyboard").font(.system(size: 11, weight: .medium))
-                    Text(isRecording ? "请按快捷键…" : (customSummary != nil ? "重录" : "录制")).font(.system(size: 11.5, weight: .medium))
-                }
-                .foregroundStyle(isRecording ? .white : (customSummary != nil ? Color.accentColor : .secondary))
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(isRecording ? Color.accentColor : (customSummary != nil ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.055)))
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }.buttonStyle(.plain).focusEffectDisabled().frame(minWidth: 88, alignment: .trailing)
-        }.padding(.vertical, 7)
-    }
 }
 
 // MARK: - AppDelegate & Menu Bar UI
@@ -2522,27 +2412,26 @@ struct SettingsRootView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private lazy var statusMenuItem = menuItem("正在连接遥控器...", icon: "dot.radiowaves.left.and.right")
-    private lazy var lastKeyMenuItem = menuItem("最近操作：暂无", icon: "clock")
     private lazy var recoverDictationItem = menuItem("复制待取回的听写", #selector(copyUnconfirmedDictation))
     private lazy var correctDictationItem = menuItem("修改上一句听写…", #selector(editLastDictation))
     private lazy var retryDictationItem = menuItem("常用词重识别上一句…", #selector(retryLastDictation))
-    private lazy var enabledMenuItem = menuItem("启用遥控器控制", #selector(toggleEnabled), icon: "bolt.circle")
-    private lazy var mouseModeMenuItem = menuItem("飞鼠鼠标模式", #selector(toggleMouseModeAction), icon: "computermouse", key: "m")
+    private lazy var enabledMenuItem = menuItem("启用听写", #selector(toggleEnabled), icon: "mic")
     private lazy var accessibilityMenuItem = menuItem("授予辅助功能权限...", #selector(requestAccessibility), icon: "lock.shield")
     private lazy var launchAtLoginMenuItem = menuItem("开机自动启动", #selector(toggleLaunchAtLogin), icon: "sunrise")
 
     private let viewModel: BridgeViewModel
     private lazy var settingsWindow: NSWindow = {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 730),
+        let window = NSWindow(contentRect: .zero,
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Chromecast 遥控器助手"
+        window.title = "Chromecast 听写设置"
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: SettingsRootView(model: viewModel))
+        let content = NSHostingView(rootView: SettingsRootView(model: viewModel))
+        window.contentView = content
+        window.setContentSize(content.fittingSize)
         window.center()
         return window
     }()
-    private let mouseController = MouseModeController()
     private let voiceOverlay: RemoteVoiceOverlayController
 
     private var lastTrustedState: Bool?
@@ -2554,10 +2443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictationPhase = DictationPhase.idle
     private var dictationStartDate: Date?
     private var lastDictationStop: Date?
-    private var queuedDictationPress: (date: Date, code: String)?
-    private var dictationPressCode: String?
-    private var consumingDictationBack = false
-    private var consumingBindingKey = false
+    private var queuedDictationPress: (date: Date, released: Bool)?
     private var lastAudioAt = Date()
     private var dictationGeneration = 0
     private var inputGeneration = 0
@@ -2596,12 +2482,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.keyMonitor = keyMonitor
         self.voiceOverlay = voiceOverlay
         super.init()
-        keyMonitor.onUsageReceived = { [weak self] in self?.handleHIDUsage($0, isRepeat: $1) }
-        keyMonitor.onUsageReleased = { [weak self] in self?.handleHIDUsageRelease($0) }
+        keyMonitor.onBackPressed = { [weak self] in self?.cancelCurrentRecording() }
     }
 
     @objc private func duplicateDidLaunch(_ notification: Notification) {
-        if !dictationBusy && voiceOverlay.model.state == .hidden { voiceOverlay.present(.notice("遥控器控制已在运行")) }
+        if !dictationBusy { voiceOverlay.showNoticeIfIdle("遥控器听写已在运行") }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2616,8 +2501,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(duplicateDidLaunch(_:)), name: Self.duplicateLaunch, object: nil)
         _ = (QwenModelStore.fast, QwenModelStore.accurate)
-        viewModel.keymap = KeymapStore.loadOrCreate()
-        if let warning = KeymapStore.loadWarning { viewModel.lastSignalSummary = warning }
         setupMenuBar()
         viewModel.controller = self
         setupMonitors()
@@ -2626,9 +2509,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: true)
         lastTrustedState = trusted
-        BridgeLogger.shared.log("ChromecastRemoteBridge 启动完成（默认鼠标模式），辅助功能权限: \(trusted ? "已授权" : "未授权")")
+        BridgeLogger.shared.log("遥控器听写已启动，辅助功能权限 \(trusted ? "已授权" : "未授权")")
         refreshStatusUI()
-        voiceOverlay.showNoticeIfIdle("🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键 · 按右下角信号源键切普通模式）", duration: 1.6)
         accessibilityPoll.repeating(2.0) { [weak self] in
             self?.keyMonitor.retryAfterPermissionChange()
             self?.refreshStatusUI()
@@ -2640,7 +2522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().removeObserver(self, name: Self.duplicateLaunch, object: nil)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         accessibilityPoll.cancel()
-        cancelDictation(); mouseController.stopMoving(); keyMonitor.stop(); voiceMonitor.stop()
+        cancelDictation(); keyMonitor.stop(); voiceMonitor.stop()
         BridgeLogger.shared.log("ChromecastRemoteBridge 已退出")
     }
 
@@ -2653,46 +2535,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        updateStatusBarIcon()
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Chromecast 听写")
+            button.image?.isTemplate = true
+            button.toolTip = "Chromecast 听写"
+        }
 
         for item in [correctDictationItem, retryDictationItem, recoverDictationItem] { item.isHidden = true }
         statusMenuItem.isEnabled = false
-        lastKeyMenuItem.isEnabled = false
-        enabledMenuItem.state = viewModel.isForwardingEnabled ? .on : .off
-        mouseModeMenuItem.state = viewModel.isMouseMode ? .on : .off
+        enabledMenuItem.state = viewModel.isDictationEnabled ? .on : .off
         launchAtLoginMenuItem.state = (try? AppPaths.hasLoginItem()) == true ? .on : .off
 
-        let advanced = menuItem("高级", icon: "gearshape.2")
-        let submenu = NSMenu()
-        submenu.items = [
-            menuItem("编辑按键配置文件", #selector(openKeymapFile), icon: "doc.text"),
-            menuItem("重新载入配置", #selector(reloadKeymap), icon: "arrow.clockwise"),
-            menuItem("查看运行日志", #selector(openLogFile), icon: "terminal")
-        ]
-        advanced.submenu = submenu
         let menu = NSMenu()
         menu.items = [
-            statusMenuItem, lastKeyMenuItem, correctDictationItem, retryDictationItem, recoverDictationItem, .separator(),
-            menuItem("偏好设置与按键映射...", #selector(openSettingsWindow), icon: "slider.horizontal.3", key: ","),
-            mouseModeMenuItem, enabledMenuItem, accessibilityMenuItem, .separator(),
-            launchAtLoginMenuItem, advanced, .separator(), menuItem("退出遥控器助手", #selector(quitApp), icon: "power", key: "q")
+            statusMenuItem, correctDictationItem, retryDictationItem, recoverDictationItem, .separator(),
+            enabledMenuItem, accessibilityMenuItem,
+            menuItem("听写设置…", #selector(openSettingsWindow), icon: "slider.horizontal.3", key: ","),
+            launchAtLoginMenuItem, menuItem("查看运行日志", #selector(openLogFile), icon: "terminal"),
+            .separator(), menuItem("退出遥控器听写", #selector(quitApp), icon: "power", key: "q")
         ]
         statusItem.menu = menu
     }
 
-    private var pairedKeys: [String: UUID] = [:]
-
     fileprivate func chooseMicrophone(_ id: UUID) {
-        viewModel.awaitingKeyBinding = false
         voiceMonitor.selectDevice(id)
-    }
-
-    fileprivate func beginKeyBinding() { viewModel.awaitingKeyBinding.toggle() }
-
-    private func keyMatchesMicrophone() -> Bool {
-        ChromecastRemote.keyMatchesMicrophone(source: keyMonitor.sourceIdentity, microphone: voiceMonitor.activeDevice,
-                                             paired: pairedKeys, keyCount: keyMonitor.readyIdentities.count,
-                                             voiceCount: voiceMonitor.availableDevices.count)
     }
 
     private func setupMonitors() {
@@ -2701,8 +2567,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor.onStatusChanged = { [weak self] state in
             guard let self else { return }
             self.viewModel.keyState = state
-            self.viewModel.keyDeviceCount = self.keyMonitor.readyIdentities.count
-            self.pairedKeys = self.pairedKeys.filter { self.keyMonitor.readyIdentities.contains($0.key) }
             self.voiceMonitor.refreshDevices()
             self.refreshStatusUI()
         }
@@ -2710,7 +2574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.viewModel.voiceConnected = ready
             self.viewModel.activeVoice = self.voiceMonitor.activeDevice
-            if !ready { self.viewModel.awaitingKeyBinding = false }
+            if ready && self.viewModel.isDictationEnabled { self.dictationManager.preflight() }
             self.refreshStatusUI()
         }
         voiceMonitor.onFirstAudio = { [weak self] in
@@ -2718,8 +2582,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.voiceOverlay.showRecording()
             self.viewModel.lastSignalSummary = "遥控器麦克风 → 正在聆听..."
         }
-        voiceMonitor.onVoicePressed = { [weak self] in self?.handleVoiceButton() }
-        voiceMonitor.onVoiceReleased = { [weak self] in self?.handleDictationRelease(code: "voice") }
+        voiceMonitor.onVoicePressed = { [weak self] in self?.toggleRemoteDictation() }
+        voiceMonitor.onVoiceReleased = { [weak self] in self?.handleDictationRelease() }
         voiceMonitor.onStreamEnded = { [weak self] in self?.stopRemoteDictation(interruption: $0) }
         dictation.onCapacityReached = { [weak self] in self?.stopRemoteDictation(interruption: "待识别录音已满") }
         dictation.onSetupRequired = { [weak self] in self?.stopRemoteDictation(interruption: $0) }
@@ -2757,12 +2621,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let destination = DictationTarget.Destination.capture()
             self.voiceOverlay.showWriting(entry.text)
             self.queueDictationResult(turn) { bridge, epoch in
-                let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination) { bridge.inputGeneration == epoch }
+                var receipt: DictationTarget.Insertion?
+                let delivery = await SystemEventPoster.typeAtChosenCaret(entry.text, to: destination, onConfirmed: { receipt = $0 }) { bridge.inputGeneration == epoch }
                 guard bridge.inputGeneration == epoch else { return }
-                if delivery == .confirmed { bridge.recovery.remove(turn: turn) }
+                if delivery == .confirmed {
+                    bridge.recovery.remove(turn: turn)
+                    if bridge.recent?.turn == turn, bridge.recent?.original == entry.text { bridge.recent?.insertion = receipt }
+                }
                 if case .interrupted(let rest) = delivery { bridge.recovery.save(rest, turn: turn) }
                 if bridge.dictationPhase == .idle, bridge.dictationGeneration == generation {
                     bridge.voiceOverlay.showDelivery(delivery, turn: turn)
+                } else if delivery.recoveryReason != nil {
+                    bridge.voiceOverlay.deferRecovery(turn)
                 }
             }
         }
@@ -2775,117 +2645,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor.start(); voiceMonitor.start()
     }
 
-    private func recordSignal(_ summary: String, updateMenu: Bool = true, log: String? = nil) {
-        viewModel.lastSignalSummary = summary
-        if updateMenu { lastKeyMenuItem.title = "最近按键：\(summary)" }
-        if let log { BridgeLogger.shared.log(log) }
-        refreshStatusUI()
-    }
-
-    private func handleHIDUsage(_ usage: UInt16, isRepeat: Bool) {
-        if consumingBindingKey && usage == 0x0041 { return }
-        if viewModel.awaitingKeyBinding {
-            if usage == 0x0041, !isRepeat, let key = keyMonitor.sourceIdentity, let mic = voiceMonitor.activeDevice {
-                pairedKeys = pairedKeys.filter { $0.value != mic }
-                pairedKeys[key] = mic; consumingBindingKey = true; viewModel.awaitingKeyBinding = false
-                voiceOverlay.showNoticeIfIdle("已关联这只遥控器", duration: 3)
-            }
-            return
+    private func handleDictationRelease() {
+        if let queued = queuedDictationPress {
+            if Date().timeIntervalSince(queued.date) >= 0.45 { queuedDictationPress = nil }
+            else { queuedDictationPress?.released = true }
         }
-        if usage == 0x0224 {
-            if consumingDictationBack { return }
-            if !isRepeat, dictationPhase == .recording || dictationPhase == .authorizing {
-                consumingDictationBack = true; cancelCurrentRecording(); return
-            }
-        }
-        let codeKey = String(format: "0x%04X", usage)
-        guard let mapping = viewModel.keymap[codeKey] else {
-            recordSignal("\(KeymapStore.keyLabel(for: codeKey)) (\(codeKey)) → 未配置",
-                         log: isRepeat ? nil : "收到未知按键 \(codeKey)，跳过")
-            return
-        }
-        // 任何时候按下绑定为「切换鼠标模式」的按键
-        if mapping.type.lowercased() == "mode_toggle" {
-            if isRepeat { return }
-            guard viewModel.isForwardingEnabled else {
-                recordSignal("\(mapping.label) (\(codeKey)) → 跳过：转发已暂停", updateMenu: false); return
-            }
-            toggleMouseMode(showHUD: true)
-            recordSignal("\(mapping.label) (\(codeKey)) → \(viewModel.isMouseMode ? "已进入鼠标模式" : "已切回普通模式")")
-            return
-        }
-        // 鼠标模式下接管方向键、OK、返回键
-        if viewModel.isMouseMode, let action = mouseController.action(for: usage) {
-            if isRepeat { return } // 60fps 平滑移指针由 MouseModeController 自行驱动
-            forward(mapping, code: codeKey, isRepeat: false, mouseAction: action)
-        } else {
-            forward(mapping, code: codeKey, isRepeat: isRepeat)
-        }
-    }
-
-    private func handleHIDUsageRelease(_ usage: UInt16) {
-        if usage == 0x0041 && consumingBindingKey { consumingBindingKey = false; return }
-        handleDictationRelease(code: String(format: "0x%04X", usage))
-        if usage == 0x0224 { consumingDictationBack = false }
-        if (0x0042...0x0045).contains(usage) { mouseController.stopMoving() }
-    }
-
-    private func handleVoiceButton() {
-        guard let mapping = viewModel.keymap["voice"] else { return }
-        if mapping.type.lowercased() == "mode_toggle" {
-            if viewModel.isForwardingEnabled { toggleMouseMode(showHUD: true) }
-        } else { forward(mapping, code: "voice", isRepeat: false) }
-    }
-
-    private func forward(_ mapping: KeyMapping, code: String, isRepeat: Bool, mouseAction: MouseModeController.Action? = nil) {
-        let name = "\(mapping.label) (\(code))"
-        if mouseAction == nil, mapping.type.lowercased() == "remote_dictation" {
-            if !viewModel.isForwardingEnabled { recordSignal("\(name) → 跳过：转发已暂停", updateMenu: false) }
-            else if !isRepeat {
-                guard code == "voice" || keyMatchesMicrophone() else {
-                    voiceOverlay.showNoticeIfIdle("请在设置中关联当前语音遥控器的按键", duration: 3); return
-                }
-                toggleRemoteDictation(code: code)
-            }
-            return
-        }
-        guard !isRepeat || mapping.repeatable == true else { return }
-        let outcome: String
-        if !viewModel.isForwardingEnabled { outcome = "跳过：转发已暂停" }
-        else if mouseAction == nil && mapping.type.lowercased() == "none" { outcome = "不响应" }
-        else if !SystemEventPoster.isAccessibilityTrusted(prompt: false) { outcome = "跳过：辅助功能未授权" }
-        else if let mouseAction { mouseAction.perform(); outcome = mouseAction.label }
-        else { outcome = SystemEventPoster.perform(mapping, isRepeat: isRepeat) ? "已转发" : "按键配置无效" }
-        let source = mouseAction != nil ? "鼠标模式 \(code)" : (code == "voice" ? "收到语音键" : "收到按键 \(code) (\(mapping.label))")
-        recordSignal("\(name) → \(outcome)", log: isRepeat ? nil : "\(source) -> \(outcome)")
-    }
-
-    private func handleDictationRelease(code: String) {
-        if let queued = queuedDictationPress, queued.code == code, Date().timeIntervalSince(queued.date) >= 0.45 {
-            queuedDictationPress = nil
-        }
-        guard dictationPressCode == code, let start = dictationStartDate else { return }
-        dictationPressCode = nil
+        guard let start = dictationStartDate else { return }
+        dictationStartDate = nil
         // 按住超过 0.45 秒后松开：自动结束录音并上屏；短按则保持持续聆听直到再次按语音键
         if Date().timeIntervalSince(start) >= 0.45 {
             stopRemoteDictation()
-        } else if code == "voice", dictationPhase == .recording {
+        } else {
+            voiceOverlay.model.handsFree = true
+            guard dictationPhase == .recording else { return }
             // HTT 松键会关闭物理音频流；短按听写需要显式开启后续采集。
             if !voiceMonitor.startMicrophone() { stopRemoteDictation() }
         }
     }
 
-    private func toggleRemoteDictation(code: String) {
+    private func toggleRemoteDictation() {
+        guard viewModel.isDictationEnabled else { return }
         switch dictationPhase {
-        case .idle: startRemoteDictation(code: code)
+        case .idle: startRemoteDictation()
         case .recording: stopRemoteDictation()
         case .authorizing: cancelCurrentRecording()
-        case .draining: queuedDictationPress = queuedDictationPress == nil ? (Date(), code) : nil
+        case .draining: queuedDictationPress = queuedDictationPress == nil ? (Date(), false) : nil
         }
     }
 
-    private func startRemoteDictation(at press: Date = Date(), code: String) {
-        guard viewModel.isForwardingEnabled else { return }
+    private func startRemoteDictation(at press: Date = Date()) {
         guard dictation.canBegin else {
             voiceOverlay.present(.notice("正在处理前面的录音，请稍后再说"))
             return
@@ -2897,7 +2685,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelRetry()
         dictationPhase = .authorizing
         dictationStartDate = press
-        dictationPressCode = code
         let pause = lastDictationStop.map { press.timeIntervalSince($0) }
         dictationGeneration += 1
         let epoch = dictationGeneration
@@ -2936,11 +2723,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.dictationPhase = .recording
+            if !IsSecureEventInputEnabled(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != getpid() {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let app = DictationTarget.prepareApplication(pid)
+                    guard let rect = DictationTarget.overlayAvoidanceBounds(in: app) else { return }
+                    DispatchQueue.main.async { [weak self, rect] in
+                        guard let self, self.dictationGeneration == epoch, self.dictationPhase == .recording,
+                              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                              let top = NSScreen.screens.first?.frame.maxY else { return }
+                        self.voiceOverlay.avoidCaret(NSRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height))
+                    }
+                }
+            }
             if self.voiceMonitor.hasReceivedAudio { self.voiceOverlay.showRecording() }
             self.dictationManager.warmUp()
             self.lastAudioAt = Date()
             self.viewModel.lastSignalSummary = self.voiceMonitor.hasReceivedAudio ? "遥控器麦克风 → 正在聆听..." : "正在等待遥控器音频"
-            self.lastKeyMenuItem.title = "最近按键：🎙 遥控器听写中"
             BridgeLogger.shared.log("开始遥控器麦克风听写")
             self.dictationTimeout.repeating(2) { [weak self] in
                 if let self, Date().timeIntervalSince(self.lastAudioAt) >= 8 { self.stopRemoteDictation() }
@@ -2971,7 +2769,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if commit { dictation.finish() }
         if let press = queuedDictationPress {
             queuedDictationPress = nil
-            startRemoteDictation(at: press.date, code: press.code)
+            startRemoteDictation(at: press.date)
+            if press.released && dictationPhase == .recording {
+                dictationStartDate = nil
+                voiceOverlay.model.handsFree = true
+            }
         }
     }
 
@@ -2997,6 +2799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationGeneration += 1; queuedDictationPress = nil; inputGeneration += 1
         pendingInput?.cancel(); pendingInput = nil; deliveringTurn = nil
         cancelRetry(); closeCorrection(); recent = nil; recovery = DictationRecovery()
+        voiceOverlay.keepRecoveries([])
         destinations.removeAll()
         recoverDictationItem.isHidden = true; correctDictationItem.isHidden = true
         lastDictationStop = nil; dictationStartDate = nil; dictationTimeout.cancel()
@@ -3011,13 +2814,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int, pause: TimeInterval?, style: DictationTextStyle, expansion: String? = nil) {
         let destination = destinations.removeValue(forKey: turn)
         dictation.clearIdlePreview()
-        guard viewModel.isForwardingEnabled else { return }
+        guard viewModel.isDictationEnabled else { return }
         let showStatus = dictationPhase == .idle && dictationGeneration == turn
         switch output {
         case .failed(let message, let recovered, let containsPreview, let hint):
             if let recovered {
                 recovery.save(recovered, turn: turn, incomplete: true)
                 if showStatus { voiceOverlay.showSpeechFailure(message, hint: hint, recoveredTurn: turn, containsPreview: containsPreview) }
+                else { voiceOverlay.deferRecovery(turn) }
                 queueDictationResult(turn) { bridge, _ in
                     bridge.recent = RecentDictation(turn: turn, segments: [], style: style, original: recovered, insertion: nil)
                     bridge.viewModel.lastSignalSummary = "\(message)，可从菜单取回已识别内容"
@@ -3053,6 +2857,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if bridge.dictationPhase == .idle, bridge.dictationGeneration == turn {
                     bridge.voiceOverlay.showDelivery(delivery, turn: turn, canRetry: canRetry)
+                } else if delivery.recoveryReason != nil {
+                    bridge.voiceOverlay.deferRecovery(turn)
                 }
             }
         }
@@ -3096,6 +2902,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func expireDictation(at now: ContinuousClock.Instant = .now) {
         recovery.expire(at: now)
+        voiceOverlay.keepRecoveries(recovery.entries.map(\.turn))
         if let last = recent, last.expires <= now {
             cancelRetry()
             recent = nil
@@ -3234,101 +3041,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DictationPasteboard.copy(text, to: .general)
     }
 
-    // MARK: - Mode Switch HUD Overlay
-
-    private func toggleMouseMode(showHUD: Bool) {
-        viewModel.isMouseMode.toggle()
-        if !viewModel.isMouseMode {
-            mouseController.stopMoving()
-        }
-        mouseModeMenuItem.state = viewModel.isMouseMode ? .on : .off
-        updateStatusBarIcon()
-        BridgeLogger.shared.log("模式切换: \(viewModel.isMouseMode ? "鼠标模式（飞鼠）" : "普通按键模式")")
-        if showHUD && !dictationBusy {
-            voiceOverlay.showNoticeIfIdle(viewModel.isMouseMode
-                ? "🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键）"
-                : "⌨️ 已切回普通按键模式")
-        }
-        refreshStatusUI()
-    }
-
-    private func updateStatusBarIcon() {
-        guard let button = statusItem.button else { return }
-        let symbolName = viewModel.isMouseMode ? "computermouse.fill" : "av.remote"
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Chromecast Remote")
-            ?? NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: "Chromecast Remote")
-        image?.isTemplate = true
-        button.image = image
-        button.toolTip = viewModel.isMouseMode
-            ? "Chromecast 遥控器（当前：鼠标模式）"
-            : "Chromecast 遥控器（当前：普通按键模式）"
-    }
-
-    fileprivate func updateKeyMapping(code: String, preset: ActionPreset) {
-        let baseName = KeymapStore.keyLabel(for: code)
-        guard persistMapping(preset.makeMapping(label: baseName), for: code) else { return }
-        BridgeLogger.shared.log("已修改按键映射 \(code) (\(baseName)) -> \(preset.title)")
-        refreshStatusUI()
-    }
-
-    fileprivate func updateShortcut(code: String, recorded: RecordedShortcut) {
-        let name = KeymapStore.keyLabel(for: code)
-        var mapping: KeyMapping
-        let log: String
-        switch recorded {
-        case .keyCombo(let key, let modifiers):
-            mapping = KeyMapping(label: name, type: "key", keyCode: key, modifiers: modifiers, mediaKey: nil, repeatable: false)
-            log = "已录制自定义快捷键"
-        case .doubleModifier(let modifier):
-            mapping = KeyMapping(label: name, type: "double_modifier", keyCode: nil, modifiers: [modifier], mediaKey: nil, repeatable: false)
-            log = "已录制双击修饰键"
-        }
-        guard let shortcut = mapping.shortcutTitle else { return }
-        mapping.label = "\(name) (\(shortcut))"
-        guard persistMapping(mapping, for: code) else { return }
-        BridgeLogger.shared.log("\(log) \(code) (\(name)) -> \(shortcut)")
-        refreshStatusUI()
-    }
-
     private func persistenceFailed(_ error: Error) {
         viewModel.lastSignalSummary = "设置未保存 · " + error.localizedDescription
         voiceOverlay.present(.failed(viewModel.lastSignalSummary))
-        refreshStatusUI()
-    }
-
-    private func persistMapping(_ mapping: KeyMapping, for code: String) -> Bool {
-        do { try KeymapStore.saveMapping(mapping, for: code) }
-        catch { persistenceFailed(error); return false }
-        viewModel.keymap[code] = mapping
-        return true
-    }
-
-    fileprivate func resetDefaultKeymap() {
-        do { try KeymapStore.save(KeymapStore.defaultMappings) }
-        catch { persistenceFailed(error); return }
-        viewModel.keymap = KeymapStore.defaultMappings
-        BridgeLogger.shared.log("已恢复默认按键映射")
-        refreshStatusUI()
-    }
-
-    fileprivate func runMuteTest() {
-        let trusted = SystemEventPoster.isAccessibilityTrusted(prompt: true)
-        refreshStatusUI()
-        guard trusted else {
-            let alert = NSAlert()
-            alert.messageText = "需要先授予「辅助功能」权限"
-            alert.informativeText = "请在系统设置 → 隐私与安全性 → 辅助功能 中勾选 ChromecastRemoteBridge，再点击「测试发送静音」。"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "去系统设置授权")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
-                requestAccessibility()
-            }
-            return
-        }
-        SystemEventPoster.postMuteTest()
-        viewModel.lastSignalSummary = "手动测试 → 已发送系统静音"
-        BridgeLogger.shared.log("已执行手动测试发送静音")
         refreshStatusUI()
     }
 
@@ -3340,14 +3055,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastTrustedState = trusted
 
-        let streamText = viewModel.connectionText
-        let modeText = viewModel.isForwardingEnabled ? (viewModel.isMouseMode ? "飞鼠模式" : "按键模式") : "已暂停"
+        let pauseText = viewModel.isDictationEnabled ? "" : " · 已暂停"
         let axText = trusted ? "" : " · 需授权"
-        statusMenuItem.title = "\(streamText) · \(modeText)\(axText)"
+        statusMenuItem.title = "\(viewModel.connectionText)\(pauseText)\(axText)"
         accessibilityMenuItem.isHidden = trusted
         correctDictationItem.isHidden = correctionPanel?.contentView == nil && (recent == nil || dictationBusy)
         recoverDictationItem.isHidden = recovery.entries.isEmpty
-        recoverDictationItem.title = recovery.entries.contains(where: \.incomplete) ? "复制待取回的听写（含部分识别结果）" : "复制待取回的听写"
+        let pending = recovery.entries.count
+        let badge = pending == 0 ? "" : " \(pending)"
+        if let button = statusItem?.button, button.title != badge {
+            button.imagePosition = pending == 0 ? .imageOnly : .imageLeading
+            button.title = badge
+        }
+        recoverDictationItem.title = "复制待取回的听写（\(pending) 条" + (recovery.entries.contains(where: \.incomplete) ? "，含部分识别结果）" : "）")
         retryDictationItem.isHidden = !canRetryLastDictation || dictationBusy
 
         if viewModel.isAccessibilityTrusted != trusted { viewModel.isAccessibilityTrusted = trusted }
@@ -3361,19 +3081,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc fileprivate func toggleEnabled() {
-        viewModel.isForwardingEnabled.toggle()
-        enabledMenuItem.state = viewModel.isForwardingEnabled ? .on : .off
-        if !viewModel.isForwardingEnabled {
-            cancelDictation()
-            mouseController.stopMoving()
-            keyMonitor.resetPressedState()
-        }
-        BridgeLogger.shared.log("按键转发状态变更: \(viewModel.isForwardingEnabled ? "启用" : "暂停")")
+        viewModel.isDictationEnabled.toggle()
+        enabledMenuItem.state = viewModel.isDictationEnabled ? .on : .off
+        if !viewModel.isDictationEnabled { cancelDictation() }
+        else if viewModel.voiceConnected { dictationManager.preflight() }
+        viewModel.lastSignalSummary = ""
         refreshStatusUI()
-    }
-
-    @objc fileprivate func toggleMouseModeAction() {
-        toggleMouseMode(showHUD: true)
     }
 
     private func openPrivacyPane(_ anchor: String) {
@@ -3393,16 +3106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openPrivacyPane("Privacy_ListenEvent")
     }
 
-    @objc private func openKeymapFile() { _ = KeymapStore.loadOrCreate(); NSWorkspace.shared.open(AppPaths.keymapURL) }
     @objc private func openLogFile() { NSWorkspace.shared.open(AppPaths.logURL) }
     @objc private func quitApp() { NSApp.terminate(nil) }
-
-    @objc private func reloadKeymap() {
-        viewModel.keymap = KeymapStore.loadOrCreate()
-        viewModel.lastSignalSummary = KeymapStore.loadWarning ?? "已重新加载按键配置"
-        BridgeLogger.shared.log(viewModel.lastSignalSummary)
-        refreshStatusUI()
-    }
 
     @objc private func toggleLaunchAtLogin() {
         let agentURL = AppPaths.launchAgentURL
@@ -3441,3 +3146,21 @@ let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 withExtendedLifetime(terminationSources) { app.run() }
+
+/* 旧版遥控功能已移除，原注释集中保留，避免与当前听写逻辑混淆。
+// MARK: - Keymap Configuration & Presets
+// "key" | "media" | "mode_toggle" | "none"
+// 若 0x0189 仍为旧默认「上一曲」，自动升级为「切换鼠标模式（飞鼠）」
+// NX_KEYTYPE_SOUND_UP
+// NX_KEYTYPE_SOUND_DOWN
+// NX_KEYTYPE_MUTE
+// NX_KEYTYPE_PLAY
+// NX_KEYTYPE_NEXT
+// NX_KEYTYPE_PREVIOUS
+// MARK: - Mouse Mode Controller (60fps Smooth Cursor & Clicks)
+// 短按立即微移 16pt，方便精确点按图标/按钮
+// 任何时候按下绑定为「切换鼠标模式」的按键
+// 鼠标模式下接管方向键、OK、返回键
+// 60fps 平滑移指针由 MouseModeController 自行驱动
+// MARK: - Mode Switch HUD Overlay
+*/

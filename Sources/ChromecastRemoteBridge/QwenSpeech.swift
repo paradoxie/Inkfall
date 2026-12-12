@@ -293,6 +293,14 @@ final class QwenSpeech {
         }
     }
 
+    // 提前校验文件，不加载权重；正式加载仍会复核文件是否变化。
+    func preflight(_ model: QwenModel) {
+        Self.queue.async(qos: .utility) { [self] in
+            let (directory, files) = modelFiles(model)
+            try? verifiedFiles.verify(files, in: directory)
+        }
+    }
+
     func warmUp(_ model: QwenModel) {
         Self.queue.async { [self] in
             idleRelease?.cancel()

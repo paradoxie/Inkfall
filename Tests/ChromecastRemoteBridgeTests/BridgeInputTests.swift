@@ -20,47 +20,51 @@ final class BridgeInputTests: XCTestCase {
         XCTAssertFalse(ChromecastRemote.matchesName("Other Remote"))
     }
 
-    func testDisconnectedAndForeignReportsCannotStartOrReleaseAKey() {
+    func testOnlyBackFromAConnectedRemoteCanCancelOncePerPress() {
         let monitor = RemoteKeyMonitor()
-        var presses: [UInt16] = [], releases: [UInt16] = []
-        monitor.onUsageReceived = { code, _ in presses.append(code) }
-        monitor.onUsageReleased = { releases.append($0) }
-        let down = Data([0x42, 0]), up = Data([0, 0])
-        XCTAssertEqual(monitor.state, .disconnected)
+        var cancellations = 0
+        monitor.onBackPressed = { cancellations += 1 }
+        let back = Data([0x24, 0x02]), up = Data([0, 0])
         monitor.deviceAdded(1, result: kIOReturnSuccess)
-        monitor.receive(down, reportID: 2, from: 2)
-        monitor.receive(down, reportID: 1, from: 1)
-        monitor.receive(Data([3]) + down, reportID: 2, from: 1)
-        XCTAssertTrue(presses.isEmpty)
-        monitor.receive(Data([2]) + down, reportID: 2, from: 1)
-        monitor.deviceAdded(2, result: kIOReturnSuccess)
+        monitor.deviceAdded(2, result: kIOReturnNotPermitted)
+        monitor.receive(back, reportID: 2, from: 2)
+        monitor.receive(back, reportID: 1, from: 1)
+        monitor.receive(Data([3]) + back, reportID: 2, from: 1)
+        for code: UInt16 in [0x41, 0x42, 0x43, 0x44, 0x45, 0x223, 0xE9, 0xEA, 0xE2, 0x77, 0x78, 0x189, 0x19E] {
+            monitor.receive(Data([UInt8(truncatingIfNeeded: code), UInt8(code >> 8)]), reportID: 2, from: 1)
+        }
+        XCTAssertEqual(cancellations, 0)
+        monitor.receive(Data([2]) + back, reportID: 2, from: 1)
         monitor.receive(up, reportID: 2, from: 2)
-        XCTAssertTrue(releases.isEmpty)
+        monitor.receive(back, reportID: 2, from: 1)
+        XCTAssertEqual(cancellations, 1)
+        monitor.receive(up, reportID: 2, from: 1)
+        monitor.receive(back, reportID: 2, from: 1)
         monitor.deviceRemoved(1)
-        XCTAssertEqual(releases, [0x42])
-        monitor.receive(down, reportID: 2, from: 1)
-        monitor.receive(down, reportID: 2, from: 2)
-        monitor.receive(up, reportID: 2, from: 2)
-        monitor.deviceRemoved(2)
-        XCTAssertEqual(presses, [0x42, 0x42])
-        XCTAssertEqual(releases, [0x42, 0x42])
-        XCTAssertEqual(monitor.state, .disconnected)
+        monitor.receive(back, reportID: 2, from: 1)
+        XCTAssertEqual(cancellations, 2)
+        monitor.deviceAdded(1, result: kIOReturnSuccess)
+        monitor.receive(back, reportID: 2, from: 1)
+        XCTAssertEqual(cancellations, 3)
     }
 
-    func testPermissionFailureAndVoiceOnlyAreNotFullConnection() {
+    func testConnectionStatusDependsOnVoiceEvenWithoutHIDPermission() {
         let monitor = RemoteKeyMonitor()
         let model = BridgeViewModel()
         monitor.onStatusChanged = { model.keyState = $0 }
-        XCTAssertEqual(model.connectionText, "遥控器未连接")
+        XCTAssertEqual(model.connectionText, "语音未连接")
         monitor.deviceAdded(1, result: kIOReturnNotPermitted)
-        XCTAssertEqual(monitor.state, .needsPermission)
-        monitor.deviceRemoved(1)
+        XCTAssertEqual(model.keyState, .needsPermission)
         model.voiceConnected = true
         XCTAssertEqual(model.connectionText, "语音已连接")
         monitor.deviceAdded(2, result: kIOReturnSuccess)
-        XCTAssertEqual(model.connectionText, "遥控器已连接")
+        XCTAssertEqual(model.connectionText, "语音已连接")
+        let mic = UUID()
+        model.voiceDevices = [VoiceDevice(id: UUID(), name: "Remote"), VoiceDevice(id: mic, name: "Remote")]
+        model.activeVoice = mic
+        XCTAssertEqual(model.connectionText, "语音已连接 · \(mic.uuidString.suffix(4))")
         model.voiceConnected = false
-        XCTAssertEqual(model.connectionText, "按键已连接")
+        XCTAssertEqual(model.connectionText, "语音未连接")
     }
 
     func testVoiceWakeFollowsFirstUsableHIDAndReconnect() {
@@ -181,6 +185,111 @@ final class BridgeInputTests: XCTestCase {
         try await withEditor(checkCorrection)
     }
 
+    @MainActor func testOverlayGetsOnlyEditorGeometryWithoutMovingSelection() async throws {
+        try await withEditor { child, directory, board in
+            let app = DictationTarget.prepareApplication(child.processIdentifier)
+            let target = try XCTUnwrap(DictationTarget.capture(frontmostPID: { child.processIdentifier }))
+            let field = try XCTUnwrap(target.focusedField())
+            let before = try XCTUnwrap(DictationTarget.position(in: field))
+            let count = board.changeCount
+            let bounds = try XCTUnwrap(DictationTarget.overlayAvoidanceBounds(in: app))
+            XCTAssertGreaterThan(bounds.height, 0)
+            XCTAssertLessThan(bounds.height, 140)
+            XCTAssertEqual(before, DictationTarget.position(in: field))
+            XCTAssertEqual(count, board.changeCount)
+            try await setEditor("table", in: directory)
+            XCTAssertNil(DictationTarget.overlayAvoidanceBounds(in: app))
+        }
+    }
+
+    @MainActor func testDelayedEditorOnlyResolvesInTheUnchangedReleaseWindow() async throws {
+        try await withEditor { child, directory, _ in
+            var activity: UInt64 = 0
+            func capture() throws -> DictationTarget.Destination {
+                try XCTUnwrap(.capture(activity: { activity }, frontmostPID: { child.processIdentifier }))
+            }
+            let field = try XCTUnwrap(capture().target.focusedField())
+            for mode in ["interaction", "otherWindow", "field"] {
+                try await setEditor("opaque", in: directory)
+                let release = try capture()
+                XCTAssertNil(release.target.focusedField())
+                if mode == "interaction" { activity += 1 }
+                let pending = Task { @MainActor in
+                    await SystemEventPoster.pasteText("听写", to: release) { true }
+                }
+                try await Task.sleep(for: .milliseconds(60))
+                try await setEditor(mode, in: directory)
+                let result = await pending.value
+                if mode == "field" {
+                    XCTAssertEqual(result, .confirmed)
+                    try await waitForValue("前听写后", in: field)
+                } else {
+                    XCTAssertNotEqual(result, .confirmed)
+                    try await waitForValue("前旧稿后", in: field)
+                }
+            }
+        }
+    }
+
+    @MainActor func testEmptyEditorCanProveFocusWithoutAnAppLevelCaret() async throws {
+        try await withEditor { child, directory, board in
+            func capture() throws -> DictationTarget.Destination {
+                try XCTUnwrap(.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            }
+            try await setEditor("field", in: directory)
+            let field = try XCTUnwrap(capture().target.focusedField())
+            let count = board.changeCount
+            for mode in ["marked", "indirect", "noSelection", "unknownAtEnd"] {
+                try await setEditor(mode, in: directory)
+                let text = mode == "marked" ? "测试一下语音输入" : String(repeating: "长句输入", count: 11)
+                let result = await SystemEventPoster.pasteText(text, to: try capture()) { true }
+                XCTAssertEqual(result, .confirmed, mode)
+                try await waitForValue((mode == "unknownAtEnd" ? "前" : "") + text, in: field)
+            }
+            try await setEditor("marked", in: directory)
+            let original = try capture()
+            try await setEditor("moved", in: directory)
+            let moved = await SystemEventPoster.pasteText("不要输入", to: original) { true }
+            XCTAssertNotEqual(moved, .confirmed)
+            try await setEditor("conflict", in: directory)
+            let conflict = await SystemEventPoster.pasteText("不要输入", to: try capture()) { true }
+            XCTAssertNotEqual(conflict, .confirmed)
+            try await waitForValue("", in: field)
+            try await setEditor("draftWithoutCaret", in: directory)
+            let unreadable = await SystemEventPoster.pasteText("不要输入", to: try capture()) { true }
+            XCTAssertEqual(unreadable, .needsCaret)
+            try await waitForValue("前旧稿后", in: field)
+            try await setEditor("marked", in: directory)
+            var receipt: DictationTarget.Insertion?
+            let chosen = await SystemEventPoster.typeAtChosenCaret("可以修订", to: try capture(), onConfirmed: { receipt = $0 }) { true }
+            XCTAssertEqual(chosen, .confirmed)
+            XCTAssertTrue(receipt?.canReplace == true)
+            XCTAssertEqual(board.changeCount, count)
+        }
+    }
+
+    @MainActor func testChangedSelectionAndDroppedFinalChunkDoNotConfirm() async throws {
+        try await withEditor { child, directory, _ in
+            func capture() throws -> DictationTarget.Destination {
+                try XCTUnwrap(.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
+            }
+            try await setEditor("longSelectionA", in: directory)
+            let destination = try capture()
+            let field = try XCTUnwrap(destination.target.focusedField())
+            try await setEditor("longSelectionB", in: directory)
+            let changed = await SystemEventPoster.pasteText("替换", to: destination) { true }
+            XCTAssertEqual(changed, .needsCaret)
+            try await waitForValue("前" + String(repeating: "选", count: 24) + "新稿后", in: field)
+            for mode in ["dropLastKnown", "dropLastUnknown"] {
+                try await setEditor(mode, in: directory)
+                let prefix = String(repeating: "测", count: 20)
+                let result = await SystemEventPoster.pasteText(prefix + "后", to: try capture()) { true }
+                XCTAssertEqual(result, .interrupted(remaining: "后"), mode)
+                try await waitForValue("前" + prefix + "后", in: field)
+            }
+        }
+    }
+
     @MainActor private func checkCorrection(child: Process, directory: URL, board: NSPasteboard) async throws {
         var activity: UInt64 = 0
         func capture() -> DictationTarget.Destination? {
@@ -248,6 +357,7 @@ final class BridgeInputTests: XCTestCase {
         let explicit = await SystemEventPoster.typeAtChosenCaret("口述", to: opaque) { true }
         XCTAssertEqual(explicit, .dispatched)
         try await setEditor("field")
+        try await waitForValue("前口述后", in: field)
         XCTAssertEqual(DictationTarget.text(in: field, range: CFRange(location: 0, length: 4)), "前口述后")
         XCTAssertEqual(board.string(forType: .string), "原剪贴板")
     }
@@ -279,8 +389,11 @@ final class BridgeInputTests: XCTestCase {
             XCTAssertEqual(result, .confirmed)
             XCTAssertTrue(receipt?.canReplace == true)
             overlay.showDelivery(result, turn: 1, canRetry: true)
-            XCTAssertFalse(panel.isVisible)
             XCTAssertEqual(overlay.model.state, .hidden)
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertFalse(panel.isKeyWindow)
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertFalse(panel.isVisible)
 
             try await setEditor("valueOnlySelection", in: directory)
             let selection = try XCTUnwrap(DictationTarget.Destination.capture(activity: { 0 }, frontmostPID: { child.processIdentifier }))
